@@ -180,6 +180,7 @@ function createContentHarness({ repeatEnabled = false, modernPlayer = null } = {
     },
   };
 
+  const windowListeners = new Map();
   const window = {
     location,
     navigator: { mediaSession: { metadata: null } },
@@ -188,8 +189,16 @@ function createContentHarness({ repeatEnabled = false, modernPlayer = null } = {
       animationFrames.push(callback);
       return animationFrames.length;
     },
+    addEventListener(type, listener) {
+      const list = windowListeners.get(type) || [];
+      list.push(listener);
+      windowListeners.set(type, list);
+    },
     dispatchEvent(event) {
       nativeEvents.push(event);
+      for (const listener of windowListeners.get(event.type) || []) {
+        listener(event);
+      }
       return true;
     },
   };
@@ -229,6 +238,7 @@ function createContentHarness({ repeatEnabled = false, modernPlayer = null } = {
     nativeEvents,
     modernPlayButton,
     secondaryModernPlayButton,
+    dispatchWindowEvent: (type, detail) => window.dispatchEvent(new FakeCustomEvent(type, { detail })),
     observerCallback: () => observerCallback?.([], null),
   };
 }
@@ -354,4 +364,47 @@ test("modern player picks the visible responsive Track header copy", () => {
     harness.hooks.getModernTrackPageButton("love @me"),
     harness.secondaryModernPlayButton,
   );
+});
+
+
+test("MAIN-world PlayManager confirmation clears pending advance suppression early", () => {
+  const harness = createContentHarness();
+  harness.hooks.shuffleRuntime.isShuffling = true;
+  harness.hooks.state.pendingAdvanceUntil = Date.now() + 6000;
+  harness.hooks.state.pendingExpectedUrl = "https://soundcloud.com/test/track";
+  harness.hooks.state.pendingExpectedTitle = "Track";
+
+  harness.dispatchWindowEvent("SC_SHUFFLE_PAGE_PLAY_RESULT", {
+    url: "https://soundcloud.com/test/track",
+    ok: true,
+    method: "soundcloud-play-manager",
+  });
+
+  assert.equal(harness.hooks.state.pendingAdvanceUntil, 0);
+  assert.equal(harness.hooks.state.pendingExpectedUrl, null);
+});
+
+test("seeking to 0:00 reports TRACK_FINISHED and keeps suppression when SoundCloud jumps tracks", () => {
+  const harness = createContentHarness();
+  harness.hooks.shuffleRuntime.isShuffling = true;
+  harness.hooks.state.lastUrl = "https://soundcloud.com/test/track";
+  harness.hooks.state.manualSeekNearEndAt = Date.now();
+  harness.audio.currentTime = 0.2;
+  harness.audio.currentSrc = "stream://native-related-track";
+
+  // SoundCloud jumps to a related track right after a manual 0:00 seek
+  harness.hooks.evaluateEnd("test");
+
+  assert.deepEqual(
+    harness.messages.filter((message) => message.type === "TRACK_FINISHED"),
+    [{ type: "TRACK_FINISHED" }],
+  );
+  assert.equal(harness.hooks.state.endedReported, true);
+  assert.ok(harness.hooks.state.pendingAdvanceUntil > Date.now());
+  assert.equal(harness.audio.paused, true);
+
+  // Native MAIN-world track-ended signal also advances when not already reported
+  harness.hooks.state.endedReported = false;
+  harness.dispatchWindowEvent("SC_SHUFFLE_NATIVE_TRACK_ENDED", { reason: "play-manager-autoplay" });
+  assert.equal(harness.messages.filter((m) => m.type === "TRACK_FINISHED").length, 2);
 });

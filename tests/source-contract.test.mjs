@@ -64,3 +64,11 @@ test("manifest and compiler retain the hardened boundaries", () => {
   assert.equal(tsconfig.compilerOptions.noUnusedLocals, true);
   assert.equal(tsconfig.compilerOptions.noUnusedParameters, true);
 });
+
+
+test("manifest declares MAIN-world inject script", () => {
+  const mainWorldEntry = manifest.content_scripts.find(
+    (entry) => entry.world === "MAIN" && entry.js?.includes("src/inject.js")
+  );
+  assert.ok(mainWorldEntry, "src/inject.js is declaratively registered in MAIN world");
+});

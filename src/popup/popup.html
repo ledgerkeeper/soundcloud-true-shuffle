@@ -6,44 +6,124 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main class="popup-shell">
-    <section class="hero-card">
-      <div class="hero-brand">
-        <div class="hero-mark" aria-hidden="true"></div>
-        <div>
-          <div class="hero-title">SoundCloud True Shuffle</div>
-          <div class="hero-subtitle">Native queue control</div>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 16 16" fill="none">
+            <path d="M2.5 5h2.2l2.3 3 2.3-3h4.2M11.5 3.3 13.5 5l-2 1.7M2.5 11h2.2l2.3-3 2.3 3h4.2M11.5 9.3 13.5 11l-2 1.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand__meta">
+          <div class="brand__title">True Shuffle</div>
+          <div class="brand__sub" id="source-caption">SoundCloud</div>
         </div>
       </div>
-      <div class="hero-state">
-        <div class="state-pill" id="state-pill" data-active="false">Idle</div>
-        <button class="toolbar-btn toolbar-btn--danger" id="stop-shuffle" type="button">Stop</button>
+      <div class="topbar__right">
+        <div class="pill" id="state-pill" data-active="false">
+          <span class="pill__dot" aria-hidden="true"></span>
+          <span id="state-pill-text">Idle</span>
+        </div>
+        <button class="icon-btn icon-btn--danger" id="stop-shuffle" type="button" title="Stop shuffle" aria-label="Stop shuffle">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="tab-bar" id="tab-banner" hidden>
+      <span class="tab-bar__label">Active on another tab</span>
+      <div class="tab-bar__actions">
+        <button class="chip-btn" id="focus-active-tab" type="button">Go to tab</button>
+        <button class="chip-btn chip-btn--accent" id="take-over-tab" type="button">Use here</button>
       </div>
     </section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">Start Shuffle</div>
-          <div class="panel-caption" id="context-caption">Reading current SoundCloud page...</div>
-        </div>
+    <section class="update-bar" id="update-banner" hidden>
+      <span class="update-bar__label" id="update-banner-text">Update available</span>
+      <div class="tab-bar__actions">
+        <a class="chip-btn chip-btn--accent chip-link" id="update-download-link" href="https://github.com/ledgerkeeper/soundcloud-true-shuffle/releases/latest" target="_blank" rel="noopener noreferrer">Update</a>
+        <button class="chip-btn chip-btn--ghost" id="dismiss-update" type="button" title="Dismiss" aria-label="Dismiss update notification">×</button>
       </div>
-      <div class="action-grid" id="context-actions"></div>
-      <div id="status" class="status status--info" aria-live="polite">Ready</div>
     </section>
 
-    <section class="panel queue-panel">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">Queue</div>
-          <div class="panel-caption" id="now-playing-caption">No active track</div>
-        </div>
-        <div class="panel-caption panel-caption--right" id="queue-caption">No queue yet</div>
+    <section class="actions-bar" aria-label="Start shuffle">
+      <div class="actions-row" id="context-actions"></div>
+    </section>
+
+    <section class="now-dock" id="now-dock" hidden>
+      <div class="now-dock__art" id="now-art"></div>
+      <div class="now-dock__info">
+        <div class="now-dock__title" id="now-title"></div>
+        <div class="now-dock__artist" id="now-artist"></div>
       </div>
-      <div class="queue-current" id="queue-current"></div>
+      <div class="now-dock__controls">
+        <button class="icon-btn" id="btn-prev" type="button" title="Previous track" aria-label="Previous track">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.5 3.5h1.4v9H3.5v-9zm9 0v9L5.8 8l6.7-4.5z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-next" type="button" title="Next track" aria-label="Next track">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M11.1 3.5h1.4v9h-1.4v-9zM3.5 3.5v9L10.2 8 3.5 3.5z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-reshuffle" type="button" title="Reshuffle remaining" aria-label="Reshuffle remaining queue">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5h2.2l5.6 6h3.2M11.5 9.2 13.5 11l-2 1.8M2.5 11h2.2l1.6-1.7M8.8 6.7 10.3 5h3.2M11.5 3.2 13.5 5l-2 1.8"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-loop" type="button" aria-pressed="false" title="Auto-reshuffle when queue ends" aria-label="Loop and auto-reshuffle">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.8 13.5 4.8l-2 2M3.2 7.8v-.5a2.5 2.5 0 0 1 2.5-2.5h7.8M4.5 13.2 2.5 11.2l2-2M12.8 8.2v.5a2.5 2.5 0 0 1-2.5 2.5H2.5"/></svg>
+        </button>
+      </div>
+    </section>
+
+    <section class="queue-section">
+      <div class="queue-head">
+        <div class="queue-head__title">
+          <span>Up Next</span>
+          <span class="queue-head__count" id="queue-caption"></span>
+        </div>
+        <div class="search-wrap" id="queue-search-wrap" hidden>
+          <svg class="search-wrap__icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.2"/>
+            <path d="m10.3 10.3 3 3" stroke-linecap="round"/>
+          </svg>
+          <input
+            id="queue-search"
+            class="search-input"
+            type="search"
+            placeholder="Filter..."
+            autocomplete="off"
+            aria-label="Filter upcoming tracks"
+          >
+        </div>
+      </div>
+
       <div class="queue-list" id="queue-list"></div>
-      <div class="queue-empty" id="queue-empty">Start a shuffle to see the next tracks here.</div>
+      <div class="queue-empty" id="queue-empty">
+        <div class="queue-empty__title" id="queue-empty-title">No active queue</div>
+        <div class="queue-empty__sub" id="queue-empty-sub">Pick a shuffle action above on any SoundCloud page.</div>
+      </div>
     </section>
+
+    <footer class="statusbar">
+      <div id="status" class="status status--info" aria-live="polite">Ready</div>
+      <div class="statusbar__right">
+        <button class="footer-btn" id="check-updates" type="button" title="Check for updates" aria-label="Check for updates">
+          <span id="version-label">v1.4.0</span>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 8a5 5 0 1 1-1.3-3.4M13 3.2v2.2h-2.2"/>
+          </svg>
+        </button>
+        <a
+          class="footer-link"
+          href="https://github.com/ledgerkeeper/soundcloud-true-shuffle"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="GitHub repository"
+          aria-label="Open GitHub repository"
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 1.2a6.8 6.8 0 0 0-2.15 13.25c.34.06.46-.15.46-.33v-1.26c-1.88.41-2.28-.8-2.28-.8-.31-.78-.75-.99-.75-.99-.62-.42.05-.41.05-.41.68.05 1.04.7 1.04.7.6 1.04 1.59.74 1.98.56.06-.44.24-.74.43-.91-1.5-.17-3.08-.75-3.08-3.34 0-.74.26-1.34.7-1.82-.07-.17-.3-.86.07-1.8 0 0 .57-.18 1.87.7a6.5 6.5 0 0 1 3.4 0c1.3-.88 1.87-.7 1.87-.7.37.94.14 1.63.07 1.8.44.48.7 1.08.7 1.82 0 2.6-1.58 3.17-3.09 3.33.24.21.46.62.46 1.26v1.87c0 .18.12.4.47.33A6.8 6.8 0 0 0 8 1.2Z"/>
+          </svg>
+        </a>
+      </div>
+    </footer>
   </main>
   <script src="popup.js"></script>
 </body>

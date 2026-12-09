@@ -229,3 +229,188 @@ test("main-world bridge resolves the target and starts it through SoundCloud Pla
   assert.equal(resultEvents.at(-1).type, "SC_SHUFFLE_PAGE_PLAY_RESULT");
   assert.equal(resultEvents.at(-1).detail.method, "soundcloud-play-manager");
 });
+
+
+test("main-world bridge cancels superseded track resolve and normalizes cross-subdomain pushState", async () => {
+  const pushedUrls = [];
+  const playSourceUrns = [];
+  const resolvers = new Map();
+  let currentSound = null;
+  let playing = false;
+
+  const makeTrack = (urn, url) => ({
+    get(key) {
+      if (key === "urn") return urn;
+      if (key === "permalink_url") return url;
+      return null;
+    },
+  });
+
+  const manager = {
+    getCurrentSound() { return currentSound; },
+    isPlaying() { return playing; },
+    playCurrent() { playing = true; },
+    playSource(_source, sound) {
+      playSourceUrns.push(sound.get("urn"));
+      currentSound = sound;
+      playing = true;
+    },
+  };
+
+  function SoundModel() {}
+  SoundModel.prototype.resource_type = "sound";
+  SoundModel.resolve = (_user, soundPermalink) => {
+    return new Promise((resolve) => {
+      resolvers.set(soundPermalink, resolve);
+    });
+  };
+
+  const modules = { 20: manager, 27: SoundModel };
+  const fakeRequire = (moduleId) => modules[moduleId];
+  fakeRequire.c = Object.fromEntries(
+    Object.entries(modules).map(([moduleId, exports]) => [moduleId, { exports }]),
+  );
+  fakeRequire.m = {};
+
+  const webpackJsonp = [];
+  webpackJsonp.push = (payload) => {
+    const moduleId = payload[2][0][0];
+    payload[1][moduleId]({}, {}, fakeRequire);
+    return 1;
+  };
+
+  const window = {
+    webpackJsonp,
+    history: {
+      pushState(_state, _title, url) {
+        pushedUrls.push(url);
+      },
+    },
+    location: { href: "https://soundcloud.com/home", origin: "https://soundcloud.com" },
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    dispatchEvent() { return true; },
+    getComputedStyle() { return { display: "block", visibility: "visible" }; },
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  vm.runInNewContext(compiledInject, {
+    URL,
+    CustomEvent: FakeEvent,
+    Event: FakeEvent,
+    MouseEvent: FakeEvent,
+    PopStateEvent: FakeEvent,
+    console: { log() {} },
+    document: { querySelectorAll: () => [], querySelector: () => null },
+    setTimeout,
+    clearTimeout,
+    window,
+  }, { filename: "src/inject.js" });
+
+  // Cross-subdomain SoundCloud URLs are normalized to path+query before pushState
+  assert.equal(window.SCShuffleNative.navigateTo("https://m.soundcloud.com/artist/track?in=set"), true);
+  assert.deepEqual(pushedUrls, ["/artist/track?in=set"]);
+
+  // Track A starts resolving, then Track B supersedes it before Track A finishes
+  const firstPromise = window.SCShuffleNative.playThroughSoundCloudManager("https://soundcloud.com/a/first");
+  const secondPromise = window.SCShuffleNative.playThroughSoundCloudManager("https://soundcloud.com/b/second");
+
+  resolvers.get("second")(makeTrack("soundcloud:tracks:2", "https://soundcloud.com/b/second"));
+  resolvers.get("first")(makeTrack("soundcloud:tracks:1", "https://soundcloud.com/a/first"));
+
+  const [firstOk, secondOk] = await Promise.all([firstPromise, secondPromise]);
+  assert.equal(firstOk, false);
+  assert.equal(secondOk, true);
+  assert.deepEqual(playSourceUrns, ["soundcloud:tracks:2"]);
+});
+
+test("main-world PlayManager hooks intercept 0:00 autoplay and playNext without blocking user clicks", () => {
+  const events = [];
+  const listeners = new Map();
+  let nativeNextCalls = 0;
+  let nativePlaySourceCalls = 0;
+  let pausedCalls = 0;
+
+  const manager = {
+    getCurrentSound: () => null,
+    isPlaying: () => true,
+    playCurrent() {},
+    pause() { pausedCalls += 1; },
+    playNext() { nativeNextCalls += 1; },
+    playSource() { nativePlaySourceCalls += 1; },
+  };
+  function SoundModel() {}
+  SoundModel.prototype.resource_type = "sound";
+  SoundModel.resolve = () => ({ done() {}, fail() {} });
+
+  const modules = { 20: manager, 27: SoundModel };
+  const fakeRequire = (id) => modules[id];
+  fakeRequire.c = Object.fromEntries(Object.entries(modules).map(([id, exports]) => [id, { exports }]));
+  fakeRequire.m = {};
+  const webpackJsonp = [];
+  webpackJsonp.push = (payload) => {
+    const id = payload[2][0][0];
+    payload[1][id]({}, {}, fakeRequire);
+    return 1;
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  }
+
+  const window = {
+    webpackJsonp,
+    history: { pushState() {} },
+    location: { href: "https://soundcloud.com/a/one", origin: "https://soundcloud.com" },
+    setTimeout,
+    clearTimeout,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    dispatchEvent(event) {
+      events.push(event);
+      listeners.get(event.type)?.(event);
+      return true;
+    },
+    getComputedStyle() { return { display: "block", visibility: "visible" }; },
+  };
+
+  vm.runInNewContext(compiledInject, {
+    URL,
+    CustomEvent: FakeEvent,
+    Event: FakeEvent,
+    MouseEvent: FakeEvent,
+    PopStateEvent: FakeEvent,
+    console: { log() {} },
+    document: { querySelectorAll: () => [], querySelector: () => null },
+    setTimeout,
+    clearTimeout,
+    window,
+  }, { filename: "src/inject.js" });
+
+  // Activate shuffle -> hooks attach to PlayManager
+  window.dispatchEvent(new FakeEvent("SC_SHUFFLE_SYNC_STATE", { detail: { isShuffling: true, repeatOne: false } }));
+
+  // 1. Native playNext is intercepted and routed to shuffle
+  manager.playNext();
+  assert.equal(nativeNextCalls, 0);
+  assert.ok(events.some((e) => e.type === "SC_SHUFFLE_NATIVE_TRACK_ENDED" && e.detail.reason === "play-manager-playNext"));
+
+  // 2. Automatic playSource after a 0:00 seek is blocked and routed to shuffle
+  window.dispatchEvent(new FakeEvent("SC_SHUFFLE_MANUAL_SEEK_END"));
+  manager.playSource({}, {}, {}, { userInitiated: false });
+  assert.equal(nativePlaySourceCalls, 0);
+  assert.equal(pausedCalls, 1);
+
+  // 3. Explicit user click on a track still works normally
+  manager.playSource({}, {}, {}, { userInitiated: true });
+  assert.equal(nativePlaySourceCalls, 1);
+});

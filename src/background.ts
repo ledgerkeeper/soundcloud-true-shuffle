@@ -2,21 +2,36 @@
 // SoundCloud True Shuffle background service worker
 // Orchestrates auth token discovery, client_id capture, deep fetch, and queue playback.
 
-const APP_VERSION_HINT = "172000";
+const DEFAULT_APP_VERSION = "172000";
 const LOG_PREFIX = "[SC True Shuffle][bg]";
 const STATE_STORAGE_KEY = "sc_shuffle_state_v2";
 const POSITION_STORAGE_KEY = "sc_shuffle_position_v1";
+const SETTINGS_STORAGE_KEY = "sc_shuffle_settings_v1";
+const CLIENT_ID_CAPTURED_AT_KEY = "client_id_captured_at";
+const APP_VERSION_STORAGE_KEY = "sc_app_version";
+const DEBUG_STORAGE_KEY = "sc_shuffle_debug";
+const UPDATE_STORAGE_KEY = "sc_shuffle_update_v1";
+const REPO_URL = "https://github.com/ledgerkeeper/soundcloud-true-shuffle";
+const RELEASES_API_URL = "https://api.github.com/repos/ledgerkeeper/soundcloud-true-shuffle/releases/latest";
+const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+
 const PLAYABLE_URL_RESOLVE_CONCURRENCY = 4;
+const TRACK_HYDRATE_BATCH_SIZE = 50;
 const MAX_POPUP_QUEUE_ITEMS = 50;
+const MAX_PLAYABLE_URL_CACHE_SIZE = 5000;
+const MAX_PAGINATION_PAGES = 500;
+const MAX_CONSECUTIVE_PLAYBACK_FAILURES = 3;
+const FETCH_TIMEOUT_MS = 20_000;
+const MAX_FETCH_RETRIES = 3;
+const CLIENT_ID_TTL_MS = 30 * 60 * 1000;
+const CLIENT_ID_PERSIST_INTERVAL_MS = 5 * 60 * 1000;
+const CLIENT_ID_WAIT_MS = 7000;
+const CLIENT_ID_SCRAPE_DELAY_MS = 800;
+const FALLBACK_CLIENT_ID = "";
 
-type QueueEntry = {
-  index: number | null;
-  url: string;
-  title: string;
-  artist: string;
-  artworkUrl: string | null;
-};
-
+type QueueEntry = RuntimeQueueEntry;
+type ApiError = Error & { status?: number; endpoint?: string };
+type PendingClientIdResolver = { resolve: (id: string) => void; reject: (error: Error) => void };
 type StatusSnapshot = {
   isShuffling: boolean;
   isActiveTab: boolean;
@@ -24,25 +39,40 @@ type StatusSnapshot = {
   currentIndex: number;
   activeTabId: number | null;
   currentEntry: QueueEntry | null;
+  sourceLabel: string | null;
+  autoReshuffle: boolean;
+  progress: ShuffleProgress | null;
 };
 
-type ApiError = Error & {
-  status?: number;
-  endpoint?: string;
-};
+let debugLoggingEnabled = false;
+let playbackQueue: QueueEntry[] = [];
+let currentIndex = 0;
+let currentSourceLabel: string | null = null;
+let autoReshuffleEnabled = false;
+let currentProgress: ShuffleProgress | null = null;
+let lastProgressBroadcastAt = 0;
+let cachedClientId: string | null = null;
+let clientIdCheckedAt = 0;
+let clientIdPersistedAt = 0;
+let cachedAppVersion = DEFAULT_APP_VERSION;
+let activeTabId: number | null = null;
+let lastAdvanceAt = 0;
+let stateHydrated = false;
+let stateHydrating: Promise<void> | null = null;
+let queueGeneration = 0;
+let queueAbortController: AbortController | null = null;
+let playbackStepAbortController: AbortController | null = null;
+let playbackWriteChain: Promise<void> = Promise.resolve();
+let clientIdScrapeInFlight: Promise<string | null> | null = null;
+const pendingClientIdResolvers: PendingClientIdResolver[] = [];
+const playableUrlCache = new Map<string, string>();
 
-type PendingClientIdResolver = {
-  resolve: (id: string) => void;
-  reject: (error: Error) => void;
-};
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function toApiError(error: unknown): ApiError | null {
-  return error instanceof Error ? error as ApiError : null;
-}
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const toApiError = (error: unknown): ApiError | null => (error instanceof Error ? (error as ApiError) : null);
+const isAbortError = (error: unknown) => !!error && typeof error === "object" && (error as { name?: unknown }).name === "AbortError";
+const createAuthHeaders = (token: string | null | undefined): Record<string, string> => (token ? { Authorization: `OAuth ${token}` } : {});
+const isQueueEntry = (entry: QueueEntry | null): entry is QueueEntry => entry !== null;
+const log = (...args: unknown[]) => { if (debugLoggingEnabled) console.log(LOG_PREFIX, ...args); };
 
 function describeApiError(error: unknown) {
   const apiError = toApiError(error);
@@ -50,19 +80,21 @@ function describeApiError(error: unknown) {
   return apiError.endpoint ? `${apiError.message} (${apiError.endpoint})` : apiError.message;
 }
 
-function createAuthHeaders(token: string | null | undefined): Record<string, string> {
-  return token ? { Authorization: `OAuth ${token}` } : {};
+function cachePlayableUrl(key: string, value: string) {
+  if (!key || !value || key === value) return;
+  if (playableUrlCache.has(key)) playableUrlCache.delete(key);
+  else if (playableUrlCache.size >= MAX_PLAYABLE_URL_CACHE_SIZE) {
+    const oldestKey = playableUrlCache.keys().next().value;
+    if (oldestKey !== undefined) playableUrlCache.delete(oldestKey);
+  }
+  playableUrlCache.set(key, value);
 }
 
-function isQueueEntry(entry: QueueEntry | null): entry is QueueEntry {
-  return entry !== null;
-}
+// ---- CHROME API WRAPPERS ----
 
-function log(...args: unknown[]) {
-  console.log(LOG_PREFIX, ...args);
-}
-
-function storageGet<T extends Record<string, unknown> = Record<string, unknown>>(keys: string | string[] | Record<string, unknown>) {
+function storageGet<T extends Record<string, unknown> = Record<string, unknown>>(
+  keys: string | string[] | Record<string, unknown>
+) {
   return new Promise<T>((resolve) => {
     try {
       chrome.storage.local.get(keys, (items) => {
@@ -136,97 +168,52 @@ function tabsSendMessage<T = RuntimeResponse>(tabId: number, message: RuntimeReq
   });
 }
 
-async function hydratePlaybackState(force = false) {
-  if (!force && stateHydrated) return;
-  if (stateHydrating) return stateHydrating;
-
-  stateHydrating = (async () => {
-    const stored = await storageGet<{
-      [STATE_STORAGE_KEY]?: {
-      queueUrls?: unknown[];
-      queueEntries?: unknown[];
-      currentIndex?: number;
-      activeTabId?: number;
-      };
-      [POSITION_STORAGE_KEY]?: {
-        currentIndex?: number;
-        activeTabId?: number;
-      };
-    }>([STATE_STORAGE_KEY, POSITION_STORAGE_KEY]);
-    const state = stored?.[STATE_STORAGE_KEY];
-    const position = stored?.[POSITION_STORAGE_KEY];
-    if (state && (Array.isArray(state.queueEntries) || Array.isArray(state.queueUrls))) {
-      const storedEntries = Array.isArray(state.queueEntries) ? state.queueEntries : [];
-      const storedUrls = Array.isArray(state.queueUrls) ? state.queueUrls : [];
-      const hasPreferredEntries = storedEntries.length > 0 || storedUrls.length === 0;
-      const hydratedEntries = hasPreferredEntries
-        ? storedEntries
-            .map((entry, index) => sanitizeQueueEntry(entry, index))
-            .filter(isQueueEntry)
-        : storedUrls
-            .map((url, index) => deriveQueueEntryFromUrl(url, index))
-            .filter(isQueueEntry);
-      const storedIndex = typeof position?.currentIndex === "number" && Number.isFinite(position.currentIndex)
-        ? position.currentIndex
-        : typeof state.currentIndex === "number" && Number.isFinite(state.currentIndex)
-          ? state.currentIndex
-          : 0;
-      setPlaybackQueueEntries(hydratedEntries, storedIndex);
-      if (typeof position?.activeTabId === "number" && Number.isFinite(position.activeTabId)) {
-        activeTabId = position.activeTabId;
-      } else if (typeof state.activeTabId === "number" && Number.isFinite(state.activeTabId)) {
-        activeTabId = state.activeTabId;
-      }
-      log("Hydrated state", { count: playbackQueue.length, index: currentIndex, tabId: activeTabId });
-      if (!hasPreferredEntries && storedUrls.length > 0) {
-        try {
-          await persistPlaybackState(true);
-        } catch (error) {
-          console.warn(LOG_PREFIX, "Legacy queue migration could not be persisted:", errorMessage(error));
-        }
-      }
-    }
-    stateHydrated = true;
-  })().finally(() => {
-    stateHydrating = null;
-  });
-
-  return stateHydrating;
+function isTabCommunicationError(errorText: unknown): boolean {
+  if (typeof errorText !== "string" || !errorText) return false;
+  const lower = errorText.toLowerCase();
+  return (
+    lower.includes("receiving end does not exist") ||
+    lower.includes("could not establish connection") ||
+    lower.includes("content script unavailable") ||
+    lower.includes("no tab with id") ||
+    lower.includes("message port closed") ||
+    lower.includes("extension context invalidated")
+  );
 }
 
-let playbackQueue: QueueEntry[] = [];
-let currentIndex = 0;
-let cachedClientId: string | null = null;
-let clientIdCheckedAt = 0;
-let activeTabId: number | null = null;
-let lastAdvanceAt = 0;
-let stateHydrated = false;
-let stateHydrating: Promise<void> | null = null;
-let queueGeneration = 0;
-let queueAbortController: AbortController | null = null;
-let playbackWriteChain: Promise<void> = Promise.resolve();
-const CLIENT_ID_TTL_MS = 30 * 60 * 1000;
-const CLIENT_ID_WAIT_MS = 7000;
-const FALLBACK_CLIENT_ID = ""; // Optional fallback
-const pendingClientIdResolvers: PendingClientIdResolver[] = [];
-const playableUrlCache = new Map<string, string>();
+// ---- GENERATION, ABORT & STATE PERSISTENCE ----
 
 function beginQueueGeneration() {
   queueGeneration += 1;
   queueAbortController?.abort();
   queueAbortController = new AbortController();
+  cancelPlaybackStep();
   return queueGeneration;
 }
 
-function isCurrentQueueGeneration(generation: number) {
-  return generation === queueGeneration;
-}
+const isCurrentQueueGeneration = (generation: number) => generation === queueGeneration;
 
 function getQueueGenerationSignal(generation: number) {
   if (!isCurrentQueueGeneration(generation) || !queueAbortController) {
     throw new DOMException("Shuffle request was superseded", "AbortError");
   }
   return queueAbortController.signal;
+}
+
+function beginPlaybackStep(parentSignal?: AbortSignal): AbortSignal {
+  playbackStepAbortController?.abort();
+  const controller = new AbortController();
+  playbackStepAbortController = controller;
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort(parentSignal.reason);
+    else parentSignal.addEventListener("abort", () => controller.abort(parentSignal.reason), { once: true });
+  }
+  return controller.signal;
+}
+
+function cancelPlaybackStep() {
+  playbackStepAbortController?.abort();
+  playbackStepAbortController = null;
 }
 
 function throwIfAborted(signal?: AbortSignal) {
@@ -240,47 +227,56 @@ function fallbackUnlessAborted<T>(_error: unknown, signal: AbortSignal | undefin
   return fallback;
 }
 
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    throwIfAborted(signal);
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const abortErr = () => (signal?.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+    if (signal?.aborted) { reject(abortErr()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(abortErr()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function updateProgress(generation: number, targetTabId: number | null, progress: Omit<ShuffleProgress, "updatedAt"> | null) {
+  if (!isCurrentQueueGeneration(generation)) return;
+  if (!progress) {
+    currentProgress = null;
+    lastProgressBroadcastAt = 0;
+    return;
+  }
+  const now = Date.now();
+  const nextProgress: ShuffleProgress = { ...progress, updatedAt: now };
+  currentProgress = nextProgress;
+  if (targetTabId !== null && now - lastProgressBroadcastAt >= 450) {
+    lastProgressBroadcastAt = now;
+    void tabsSendMessage(targetTabId, { action: "SC_SHUFFLE_PROGRESS", progress: nextProgress });
+  }
+}
+
 function runSerializedPlaybackWrite<T>(operation: () => Promise<T>): Promise<T> {
   const result = playbackWriteChain.then(operation, operation);
   playbackWriteChain = result.then(() => undefined, () => undefined);
   return result;
 }
 
-function createPlaybackStorageItems(
-  entries: QueueEntry[],
-  index: number,
-  tabId: number | null,
-  includeQueue: boolean
-) {
-  const savedAt = Date.now();
-  const position = { currentIndex: index, activeTabId: tabId, savedAt };
-  if (!includeQueue) return { [POSITION_STORAGE_KEY]: position };
-  return {
-    [STATE_STORAGE_KEY]: {
-      queueEntries: entries,
-      currentIndex: index,
-      activeTabId: tabId,
-      savedAt,
-    },
-    [POSITION_STORAGE_KEY]: position,
-  };
-}
-
 async function writePlaybackSnapshot(
   entries: QueueEntry[],
   index: number,
   tabId: number | null,
-  includeQueue: boolean
+  includeQueue: boolean,
+  sourceLabel: string | null = currentSourceLabel
 ) {
-  const stored = await storageSet(createPlaybackStorageItems(entries, index, tabId, includeQueue));
+  const savedAt = Date.now();
+  const position = { currentIndex: index, activeTabId: tabId, savedAt };
+  const items = includeQueue
+    ? { [STATE_STORAGE_KEY]: { queueEntries: entries, currentIndex: index, activeTabId: tabId, sourceLabel, savedAt }, [POSITION_STORAGE_KEY]: position }
+    : { [POSITION_STORAGE_KEY]: position };
+  const stored = await storageSet(items);
   if (!stored) throw new Error("Unable to persist playback state");
-}
-
-async function persistPlaybackState(queueChanged = false) {
-  const entries = playbackQueue.map((entry) => ({ ...entry }));
-  const index = currentIndex;
-  const tabId = activeTabId;
-  return runSerializedPlaybackWrite(() => writePlaybackSnapshot(entries, index, tabId, queueChanged));
 }
 
 function resolveTargetTabId(...candidates: Array<number | null | undefined>): number | null {
@@ -296,18 +292,17 @@ function isFromActiveTab(senderTabId: number | null | undefined) {
   return senderTabId === activeTabId;
 }
 
-function sanitizeQueueEntry(entry: any, fallbackIndex: number | null = null): QueueEntry | null {
+function sanitizeQueueEntry(entry: unknown, fallbackIndex: number | null = null): QueueEntry | null {
   if (!entry || typeof entry !== "object") return null;
-  const url = typeof entry.url === "string" && entry.url.startsWith("http") ? entry.url : null;
+  const c = entry as Record<string, unknown>;
+  const url = typeof c.url === "string" && c.url.startsWith("http") ? c.url : null;
   if (!url) return null;
   return {
-    index: Number.isFinite(entry.index) ? entry.index : fallbackIndex,
+    index: typeof c.index === "number" && Number.isFinite(c.index) ? c.index : fallbackIndex,
     url,
-    title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : "Untitled track",
-    artist: typeof entry.artist === "string" ? entry.artist.trim() : "",
-    artworkUrl: typeof entry.artworkUrl === "string" && entry.artworkUrl.startsWith("http")
-      ? entry.artworkUrl
-      : null,
+    title: typeof c.title === "string" && c.title.trim() ? c.title.trim() : "Untitled track",
+    artist: typeof c.artist === "string" ? c.artist.trim() : "",
+    artworkUrl: typeof c.artworkUrl === "string" && c.artworkUrl.startsWith("http") ? c.artworkUrl : null,
   };
 }
 
@@ -315,20 +310,13 @@ function deriveQueueEntryFromUrl(url: unknown, index: number | null = null): Que
   if (typeof url !== "string" || !url.startsWith("http")) return null;
   let title = url;
   try {
-    const parsed = new URL(url);
-    const parts = parsed.pathname.split("/").filter(Boolean);
+    const parts = new URL(url).pathname.split("/").filter(Boolean);
     title = decodeURIComponent(parts[parts.length - 1] || url).replace(/[-_]+/g, " ");
   } catch {}
-  return {
-    index,
-    url,
-    title,
-    artist: "",
-    artworkUrl: null,
-  };
+  return { index, url, title, artist: "", artworkUrl: null };
 }
 
-function queueEntryFromTrack(track: any, index: number | null = null): QueueEntry | null {
+function queueEntryFromTrack(track: ScTrack | null | undefined, index: number | null = null): QueueEntry | null {
   const url = normalizeTrackUrl(track);
   if (!url) return null;
   return sanitizeQueueEntry({
@@ -341,75 +329,123 @@ function queueEntryFromTrack(track: any, index: number | null = null): QueueEntr
 }
 
 function normalizePlaybackQueueEntries(entries: QueueEntry[]) {
-  return entries
-    .map((entry, index) => sanitizeQueueEntry({ ...entry, index }, index))
-    .filter(isQueueEntry);
+  return entries.map((entry, index) => sanitizeQueueEntry({ ...entry, index }, index)).filter(isQueueEntry);
 }
 
-function setPlaybackQueueEntries(entries: QueueEntry[], startingIndex = 0) {
-  playbackQueue = normalizePlaybackQueueEntries(entries);
-  currentIndex = Math.max(0, Math.min(startingIndex, playbackQueue.length));
+async function hydratePlaybackState(force = false) {
+  if (!force && stateHydrated) return;
+  if (stateHydrating) return stateHydrating;
+
+  stateHydrating = (async () => {
+    const stored = await storageGet<{
+      [STATE_STORAGE_KEY]?: {
+        queueUrls?: unknown[];
+        queueEntries?: unknown[];
+        currentIndex?: number;
+        activeTabId?: number | null;
+        sourceLabel?: string | null;
+      };
+      [POSITION_STORAGE_KEY]?: { currentIndex?: number; activeTabId?: number | null };
+      [SETTINGS_STORAGE_KEY]?: { autoReshuffle?: boolean };
+      [DEBUG_STORAGE_KEY]?: boolean;
+    }>([STATE_STORAGE_KEY, POSITION_STORAGE_KEY, SETTINGS_STORAGE_KEY, DEBUG_STORAGE_KEY]);
+
+    if (typeof stored?.[DEBUG_STORAGE_KEY] === "boolean") debugLoggingEnabled = stored[DEBUG_STORAGE_KEY];
+    if (typeof stored?.[SETTINGS_STORAGE_KEY]?.autoReshuffle === "boolean") {
+      autoReshuffleEnabled = stored[SETTINGS_STORAGE_KEY].autoReshuffle;
+    }
+
+    const state = stored?.[STATE_STORAGE_KEY];
+    const position = stored?.[POSITION_STORAGE_KEY];
+    if (state && (Array.isArray(state.queueEntries) || Array.isArray(state.queueUrls))) {
+      const storedEntries = Array.isArray(state.queueEntries) ? state.queueEntries : [];
+      const storedUrls = Array.isArray(state.queueUrls) ? state.queueUrls : [];
+      const hasPreferredEntries = storedEntries.length > 0 || storedUrls.length === 0;
+      const hydratedEntries = hasPreferredEntries
+        ? storedEntries.map((entry, idx) => sanitizeQueueEntry(entry, idx)).filter(isQueueEntry)
+        : storedUrls.map((url, idx) => deriveQueueEntryFromUrl(url, idx)).filter(isQueueEntry);
+      const storedIndex =
+        typeof position?.currentIndex === "number" && Number.isFinite(position.currentIndex)
+          ? position.currentIndex
+          : typeof state.currentIndex === "number" && Number.isFinite(state.currentIndex)
+            ? state.currentIndex
+            : 0;
+      playbackQueue = normalizePlaybackQueueEntries(hydratedEntries);
+      currentIndex = Math.max(0, Math.min(storedIndex, playbackQueue.length));
+      currentSourceLabel = typeof state.sourceLabel === "string" && state.sourceLabel.trim() ? state.sourceLabel.trim() : null;
+      if (position && Object.prototype.hasOwnProperty.call(position, "activeTabId")) {
+        activeTabId = typeof position.activeTabId === "number" && Number.isFinite(position.activeTabId) ? position.activeTabId : null;
+      } else if (typeof state.activeTabId === "number" && Number.isFinite(state.activeTabId)) {
+        activeTabId = state.activeTabId;
+      }
+      log("Hydrated state", { count: playbackQueue.length, index: currentIndex, tabId: activeTabId });
+      if (!hasPreferredEntries && storedUrls.length > 0) {
+        try {
+          const snapshot = playbackQueue.map((e) => ({ ...e }));
+          await runSerializedPlaybackWrite(() => writePlaybackSnapshot(snapshot, currentIndex, activeTabId, true, currentSourceLabel));
+        } catch (error) {
+          console.warn(LOG_PREFIX, "Legacy queue migration could not be persisted:", errorMessage(error));
+        }
+      }
+    }
+    stateHydrated = true;
+  })().finally(() => {
+    stateHydrating = null;
+  });
+
+  return stateHydrating;
 }
 
 async function commitPlaybackQueue(
   entries: QueueEntry[],
   startingIndex: number,
   tabId: number | null,
-  generation: number
+  generation: number,
+  sourceLabel: string | null = currentSourceLabel
 ) {
   const nextQueue = normalizePlaybackQueueEntries(entries);
   const nextIndex = Math.max(0, Math.min(startingIndex, nextQueue.length));
 
   await runSerializedPlaybackWrite(async () => {
+    if (!isCurrentQueueGeneration(generation)) throw new DOMException("Shuffle request was superseded", "AbortError");
+    await writePlaybackSnapshot(nextQueue, nextIndex, tabId, true, sourceLabel);
     if (!isCurrentQueueGeneration(generation)) {
+      await writePlaybackSnapshot(playbackQueue, currentIndex, activeTabId, true, currentSourceLabel);
       throw new DOMException("Shuffle request was superseded", "AbortError");
     }
-
-    await writePlaybackSnapshot(nextQueue, nextIndex, tabId, true);
-    if (!isCurrentQueueGeneration(generation)) {
-      // The storage write cannot be cancelled once Chrome has accepted it.
-      // Restore the still-active in-memory queue; the newer generation's own
-      // serialized commit (for example STOP) will run after this repair.
-      await writePlaybackSnapshot(playbackQueue, currentIndex, activeTabId, true);
-      throw new DOMException("Shuffle request was superseded", "AbortError");
-    }
-
     playbackQueue = nextQueue;
     currentIndex = nextIndex;
     activeTabId = tabId;
+    currentSourceLabel = sourceLabel;
   });
 }
 
-async function commitPlaybackPosition(nextIndex: number, signal?: AbortSignal) {
+async function commitPlaybackPosition(nextIndex: number, signal?: AbortSignal, nextTabId?: number | null) {
   const expectedQueue = playbackQueue;
   const previousIndex = currentIndex;
-  const expectedTabId = activeTabId;
+  const previousTabId = activeTabId;
+  const resolvedTabId = nextTabId !== undefined ? nextTabId : previousTabId;
   const boundedIndex = Math.max(0, Math.min(nextIndex, expectedQueue.length));
   await runSerializedPlaybackWrite(async () => {
     throwIfAborted(signal);
-    if (playbackQueue !== expectedQueue) {
-      throw new DOMException("Playback queue changed", "AbortError");
-    }
-    await writePlaybackSnapshot(expectedQueue, boundedIndex, expectedTabId, false);
+    if (playbackQueue !== expectedQueue) throw new DOMException("Playback queue changed", "AbortError");
+    await writePlaybackSnapshot(expectedQueue, boundedIndex, resolvedTabId, false);
     if (signal?.aborted || playbackQueue !== expectedQueue) {
-      await writePlaybackSnapshot(expectedQueue, previousIndex, expectedTabId, false);
+      await writePlaybackSnapshot(expectedQueue, previousIndex, previousTabId, false);
       throwIfAborted(signal);
       throw new DOMException("Playback queue changed", "AbortError");
     }
     currentIndex = boundedIndex;
+    activeTabId = resolvedTabId;
   });
 }
 
 async function commitPlayableQueueUrl(index: number, url: string, signal?: AbortSignal) {
   const expectedQueue = playbackQueue;
-  const nextQueue = expectedQueue.map((entry, entryIndex) =>
-    entryIndex === index ? { ...entry, url } : { ...entry }
-  );
+  const nextQueue = expectedQueue.map((entry, idx) => (idx === index ? { ...entry, url } : { ...entry }));
   await runSerializedPlaybackWrite(async () => {
     throwIfAborted(signal);
-    if (playbackQueue !== expectedQueue) {
-      throw new DOMException("Playback queue changed", "AbortError");
-    }
+    if (playbackQueue !== expectedQueue) throw new DOMException("Playback queue changed", "AbortError");
     await writePlaybackSnapshot(nextQueue, currentIndex, activeTabId, true);
     if (signal?.aborted || playbackQueue !== expectedQueue) {
       await writePlaybackSnapshot(expectedQueue, currentIndex, activeTabId, true);
@@ -420,31 +456,83 @@ async function commitPlayableQueueUrl(index: number, url: string, signal?: Abort
   });
 }
 
-function getQueueEntriesForPopup(maxItems = MAX_POPUP_QUEUE_ITEMS) {
-  const startIndex = Math.max(currentIndex + 1, 0);
-  return playbackQueue
-    .slice(startIndex, startIndex + maxItems)
-    .map((entry) => ({
-      index: entry.index,
-      url: entry.url,
-      title: entry.title,
-      artist: entry.artist,
-      artworkUrl: entry.artworkUrl,
-    }));
+function getQueueEntriesForPopup(maxItems = MAX_POPUP_QUEUE_ITEMS, query = "") {
+  const remaining = playbackQueue.slice(Math.max(currentIndex + 1, 0));
+  const needle = query.trim().toLowerCase();
+  const filtered = needle
+    ? remaining.filter((e) =>
+        e.title.toLowerCase().includes(needle) ||
+        e.artist.toLowerCase().includes(needle) ||
+        e.url.toLowerCase().includes(needle)
+      )
+    : remaining;
+  return {
+    matchedCount: filtered.length,
+    entries: filtered.slice(0, maxItems).map((e) => ({
+      index: e.index,
+      url: e.url,
+      title: e.title,
+      artist: e.artist,
+      artworkUrl: e.artworkUrl,
+    })),
+  };
 }
 
-// Try to reuse OAuth token from existing SC session
+// ---- AUTH & CLIENT_ID ----
+
 async function getAuthToken(signal?: AbortSignal): Promise<string | null> {
   throwIfAborted(signal);
-  const cookie = await cookiesGet({
-    url: "https://soundcloud.com",
-    name: "oauth_token",
-  });
+  const cookie = await cookiesGet({ url: "https://soundcloud.com", name: "oauth_token" });
   throwIfAborted(signal);
   return cookie ? cookie.value : null;
 }
 
-// Resolve client_id by passively intercepting outbound API calls or cached storage
+async function discoverClientIdFromBundles(signal?: AbortSignal): Promise<string | null> {
+  throwIfAborted(signal);
+  if (clientIdScrapeInFlight) return clientIdScrapeInFlight;
+
+  const task = (async (): Promise<string | null> => {
+    try {
+      const htmlRes = await fetchWithTimeout("https://soundcloud.com/", { signal }, 8000);
+      if (!htmlRes.ok) return null;
+      const html = await htmlRes.text();
+      throwIfAborted(signal);
+      const scriptUrls = Array.from(html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"'\s]+\.js/g), (m) => m[0]);
+      for (const scriptUrl of scriptUrls.slice(-6).reverse()) {
+        throwIfAborted(signal);
+        try {
+          const jsRes = await fetchWithTimeout(scriptUrl, { signal }, 8000);
+          if (!jsRes.ok) continue;
+          const match = (await jsRes.text()).match(/client_id\s*[:=]\s*["']([a-zA-Z0-9]{20,40})["']/);
+          if (match?.[1]) {
+            rememberClientId(match[1]);
+            log("Discovered client_id from SoundCloud asset bundle");
+            return match[1];
+          }
+        } catch {
+          throwIfAborted(signal);
+        }
+      }
+      return null;
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      return null;
+    }
+  })().finally(() => {
+    if (clientIdScrapeInFlight === task) clientIdScrapeInFlight = null;
+  });
+
+  clientIdScrapeInFlight = task;
+  return task;
+}
+
+function invalidateClientId(badClientId?: string) {
+  if (!badClientId || cachedClientId === badClientId) {
+    cachedClientId = null;
+    clientIdCheckedAt = 0;
+  }
+}
+
 async function getClientId(forceRefresh = false, signal?: AbortSignal): Promise<string> {
   throwIfAborted(signal);
   const now = Date.now();
@@ -452,54 +540,55 @@ async function getClientId(forceRefresh = false, signal?: AbortSignal): Promise<
     return cachedClientId;
   }
 
-  if (!cachedClientId) {
-    const stored = await storageGet<{ client_id?: string }>("client_id");
+  if (!forceRefresh && !cachedClientId) {
+    const stored = await storageGet<{ client_id?: string; [CLIENT_ID_CAPTURED_AT_KEY]?: number }>([
+      "client_id",
+      CLIENT_ID_CAPTURED_AT_KEY,
+    ]);
     throwIfAborted(signal);
     if (stored?.client_id) {
+      const capturedAt =
+        typeof stored[CLIENT_ID_CAPTURED_AT_KEY] === "number" && Number.isFinite(stored[CLIENT_ID_CAPTURED_AT_KEY])
+          ? stored[CLIENT_ID_CAPTURED_AT_KEY]
+          : now;
       cachedClientId = stored.client_id;
-      clientIdCheckedAt = now;
-      return cachedClientId;
+      clientIdCheckedAt = capturedAt;
+      clientIdPersistedAt = capturedAt;
+      if (now - capturedAt < CLIENT_ID_TTL_MS) return cachedClientId;
     }
   }
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let timerId = 0;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let scrapeTimerId: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => {
-      if (timerId) clearTimeout(timerId);
+      if (timerId !== null) clearTimeout(timerId);
+      if (scrapeTimerId !== null) clearTimeout(scrapeTimerId);
       signal?.removeEventListener("abort", onAbort);
       const index = pendingClientIdResolvers.indexOf(pending);
       if (index >= 0) pendingClientIdResolvers.splice(index, 1);
     };
-    const finishResolve = (id: string) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(id);
-    };
-    const finishReject = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const onAbort = () => {
-      const reason = signal?.reason;
-      finishReject(reason instanceof Error ? reason : new DOMException("Shuffle request was superseded", "AbortError"));
-    };
-    const pending: PendingClientIdResolver = {
-      resolve: finishResolve,
-      reject: finishReject,
-    };
+    const finishResolve = (id: string) => { if (!settled) { settled = true; cleanup(); resolve(id); } };
+    const finishReject = (error: Error) => { if (!settled) { settled = true; cleanup(); reject(error); } };
+    const onAbort = () => finishReject(
+      signal?.reason instanceof Error ? signal.reason : new DOMException("Shuffle request was superseded", "AbortError")
+    );
+    const pending: PendingClientIdResolver = { resolve: finishResolve, reject: finishReject };
 
     pendingClientIdResolvers.push(pending);
     signal?.addEventListener("abort", onAbort, { once: true });
+
+    scrapeTimerId = setTimeout(() => {
+      if (!settled && !signal?.aborted) void discoverClientIdFromBundles(signal).catch(() => null);
+    }, forceRefresh ? 50 : CLIENT_ID_SCRAPE_DELAY_MS);
+
     timerId = setTimeout(() => {
       const cid = cachedClientId || FALLBACK_CLIENT_ID;
       if (cid) {
         cachedClientId = cid;
         clientIdCheckedAt = Date.now();
-        storageSet({ client_id: cid }).finally(() => finishResolve(cid));
+        storageSet({ client_id: cid, [CLIENT_ID_CAPTURED_AT_KEY]: clientIdCheckedAt }).finally(() => finishResolve(cid));
       } else {
         finishReject(new Error("Unable to resolve client_id (no network capture). Try playing a track first."));
       }
@@ -511,74 +600,348 @@ async function getClientId(forceRefresh = false, signal?: AbortSignal): Promise<
 
 function rememberClientId(id: string) {
   if (!id) return;
+  const now = Date.now();
+  const changed = id !== cachedClientId;
   cachedClientId = id;
-  clientIdCheckedAt = Date.now();
-  storageSet({ client_id: id });
-  log("Captured client_id");
-  for (const pending of [...pendingClientIdResolvers]) {
-    pending.resolve(id);
+  clientIdCheckedAt = now;
+  if (changed || now - clientIdPersistedAt >= CLIENT_ID_PERSIST_INTERVAL_MS) {
+    clientIdPersistedAt = now;
+    void storageSet({ client_id: id, [CLIENT_ID_CAPTURED_AT_KEY]: now });
+    log("Captured client_id");
   }
+  for (const pending of [...pendingClientIdResolvers]) pending.resolve(id);
 }
 
-// Passive capture of client_id from SC API traffic
+function rememberAppVersion(version: string) {
+  if (!version || version === cachedAppVersion) return;
+  cachedAppVersion = version;
+  void storageSet({ [APP_VERSION_STORAGE_KEY]: version });
+  log("Captured app_version", version);
+}
+
+// ---- LIFECYCLE LISTENERS ----
+
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     try {
       const url = new URL(details.url);
       const cid = url.searchParams.get("client_id");
       if (cid) rememberClientId(cid);
+      const appVersion = url.searchParams.get("app_version");
+      if (appVersion) rememberAppVersion(appVersion);
     } catch (e) {
-      console.warn("onBeforeRequest parse failed", errorMessage(e));
+      console.warn(LOG_PREFIX, "onBeforeRequest parse failed", errorMessage(e));
     }
   },
   { urls: ["*://api-v2.soundcloud.com/*"] },
   []
 );
 
-// Hydrate caches on startup
+chrome.tabs?.onRemoved?.addListener?.((removedTabId) => {
+  void (async () => {
+    await hydratePlaybackState();
+    if (activeTabId !== removedTabId) return;
+    log("Controller tab closed; detaching activeTabId", { removedTabId });
+    try {
+      await commitPlaybackPosition(currentIndex, undefined, null);
+    } catch (error) {
+      console.warn(LOG_PREFIX, "Failed to persist detached tab state:", errorMessage(error));
+    }
+  })();
+});
+
+// Hydrate startup caches
 (async () => {
-  const stored = await storageGet<{ client_id?: string }>("client_id");
+  const stored = await storageGet<{
+    client_id?: string;
+    [CLIENT_ID_CAPTURED_AT_KEY]?: number;
+    [APP_VERSION_STORAGE_KEY]?: string;
+  }>(["client_id", CLIENT_ID_CAPTURED_AT_KEY, APP_VERSION_STORAGE_KEY]);
   if (stored?.client_id) {
     cachedClientId = stored.client_id;
-    clientIdCheckedAt = Date.now();
+    clientIdCheckedAt =
+      typeof stored[CLIENT_ID_CAPTURED_AT_KEY] === "number" && Number.isFinite(stored[CLIENT_ID_CAPTURED_AT_KEY])
+        ? stored[CLIENT_ID_CAPTURED_AT_KEY]
+        : Date.now();
+    clientIdPersistedAt = clientIdCheckedAt;
+  }
+  if (typeof stored?.[APP_VERSION_STORAGE_KEY] === "string" && stored[APP_VERSION_STORAGE_KEY]) {
+    cachedAppVersion = stored[APP_VERSION_STORAGE_KEY];
   }
 })();
 
-(async () => {
-  await hydratePlaybackState(true);
-})();
+void hydratePlaybackState(true);
 
-// Fetch likes or playlist tracks (handles pagination via next_href)
-async function fetchAllTracks(endpoint: string, token: string | null, clientId: string, signal?: AbortSignal) {
-  const accumulated: any[] = [];
-  let nextEndpoint = endpoint;
-  const headers = createAuthHeaders(token);
+// ---- GITHUB RELEASE UPDATE CHECK ----
 
-  while (nextEndpoint) {
+function parseVersionParts(version: string) {
+  const cleaned = version.trim().replace(/^v/i, "");
+  const [core, prerelease = ""] = cleaned.split("-", 2);
+  const nums = core.split(".").map((part) => Number.parseInt(part, 10));
+  return { nums: [nums[0] || 0, nums[1] || 0, nums[2] || 0], prerelease };
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = parseVersionParts(a);
+  const pb = parseVersionParts(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] > pb.nums[i] ? 1 : -1;
+  }
+  if (!pa.prerelease && pb.prerelease) return 1;
+  if (pa.prerelease && !pb.prerelease) return -1;
+  return pa.prerelease.localeCompare(pb.prerelease);
+}
+
+function getCurrentExtensionVersion(): string {
+  try {
+    const version = chrome.runtime?.getManifest?.()?.version;
+    if (typeof version === "string" && version.trim()) return version.trim();
+  } catch {}
+  return "0.0.0";
+}
+
+function updateActionBadge(info: UpdateInfo | null) {
+  try {
+    const show = !!info?.hasUpdate && info.latestVersion !== info.dismissedVersion;
+    chrome.action?.setBadgeText?.({ text: show ? "!" : "" });
+    if (show) chrome.action?.setBadgeBackgroundColor?.({ color: "#ff5500" });
+  } catch {}
+}
+
+async function checkForUpdates(force = false): Promise<UpdateInfo> {
+  const currentVersion = getCurrentExtensionVersion();
+  const stored = (await storageGet<{ [UPDATE_STORAGE_KEY]?: UpdateInfo }>(UPDATE_STORAGE_KEY))?.[UPDATE_STORAGE_KEY] || null;
+  const now = Date.now();
+
+  if (!force && stored && stored.currentVersion === currentVersion && now - stored.checkedAt < UPDATE_CHECK_INTERVAL_MS) {
+    updateActionBadge(stored);
+    return stored;
+  }
+
+  const fallbackInfo: UpdateInfo = {
+    currentVersion,
+    latestVersion: stored?.latestVersion || null,
+    releaseUrl: stored?.releaseUrl || `${REPO_URL}/releases/latest`,
+    hasUpdate: stored?.latestVersion ? compareVersions(stored.latestVersion, currentVersion) > 0 : false,
+    dismissedVersion: stored?.dismissedVersion || null,
+    checkedAt: stored?.checkedAt || 0,
+  };
+
+  try {
+    const res = await fetchWithTimeout(RELEASES_API_URL, { headers: { Accept: "application/vnd.github+json" } }, 8000);
+    if (!res.ok) throw new Error(`GitHub API ${res.status}`);
+    const data = (await res.json()) as { tag_name?: string; html_url?: string };
+    const latestVersion = typeof data.tag_name === "string" ? data.tag_name.trim().replace(/^v/i, "") : null;
+    const rawUrl = typeof data.html_url === "string" && data.html_url.startsWith(`${REPO_URL}/`)
+      ? data.html_url
+      : `${REPO_URL}/releases/latest`;
+    const hasUpdate = !!latestVersion && compareVersions(latestVersion, currentVersion) > 0;
+    const nextInfo: UpdateInfo = {
+      currentVersion,
+      latestVersion,
+      releaseUrl: rawUrl,
+      hasUpdate,
+      dismissedVersion: stored?.dismissedVersion || null,
+      checkedAt: now,
+    };
+    await storageSet({ [UPDATE_STORAGE_KEY]: nextInfo });
+    updateActionBadge(nextInfo);
+    return nextInfo;
+  } catch (error) {
+    log("Update check failed:", errorMessage(error));
+    if (force) throw error;
+    updateActionBadge(fallbackInfo);
+    return fallbackInfo;
+  }
+}
+
+async function dismissUpdateNotification(version: string): Promise<UpdateInfo> {
+  const currentVersion = getCurrentExtensionVersion();
+  const stored = (await storageGet<{ [UPDATE_STORAGE_KEY]?: UpdateInfo }>(UPDATE_STORAGE_KEY))?.[UPDATE_STORAGE_KEY];
+  const nextInfo: UpdateInfo = {
+    currentVersion,
+    latestVersion: stored?.latestVersion || version,
+    releaseUrl: stored?.releaseUrl || `${REPO_URL}/releases/latest`,
+    hasUpdate: stored?.hasUpdate ?? false,
+    dismissedVersion: version,
+    checkedAt: stored?.checkedAt || Date.now(),
+  };
+  await storageSet({ [UPDATE_STORAGE_KEY]: nextInfo });
+  updateActionBadge(nextInfo);
+  return nextInfo;
+}
+
+chrome.runtime?.onStartup?.addListener?.(() => { void checkForUpdates(false).catch(() => {}); });
+chrome.runtime?.onInstalled?.addListener?.(() => { void checkForUpdates(false).catch(() => {}); });
+
+// ---- RESILIENT NETWORK LAYER ----
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit & { signal?: AbortSignal } = {},
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const parentSignal = options.signal;
+  throwIfAborted(parentSignal);
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => { timedOut = true; controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)); }, timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (parentSignal?.aborted) throwIfAborted(parentSignal);
+    if (timedOut) {
+      const timeoutError: ApiError = new Error(`Request timed out (${timeoutMs}ms)`);
+      timeoutError.endpoint = url;
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+function parseRetryAfterMs(response: Response): number | null {
+  try {
+    const header = response.headers?.get?.("retry-after");
+    if (!header) return null;
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 5000);
+    const dateMs = Date.parse(header);
+    if (Number.isFinite(dateMs)) return Math.max(0, Math.min(dateMs - Date.now(), 5000));
+  } catch {}
+  return null;
+}
+
+const isRetryableStatus = (status: number) => status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+
+function isRetryableNetworkError(error: unknown): boolean {
+  if (isAbortError(error)) return false;
+  if (error instanceof TypeError) return true;
+  const msg = errorMessage(error).toLowerCase();
+  return msg.includes("timed out") || msg.includes("network") || msg.includes("failed to fetch");
+}
+
+async function fetchApiResponse(
+  rawUrl: string,
+  options: {
+    token?: string | null;
+    clientId?: string | null;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+    allowClientIdRefresh?: boolean;
+  } = {}
+): Promise<{ response: Response; clientId: string | null }> {
+  const { token, signal, allowClientIdRefresh = true } = options;
+  let activeClientId = options.clientId || null;
+  let refreshedClientId = false;
+  const headers: Record<string, string> = { ...createAuthHeaders(token), ...(options.headers || {}) };
+
+  for (let attempt = 0; attempt < MAX_FETCH_RETRIES; attempt += 1) {
     throwIfAborted(signal);
+    const url = new URL(rawUrl);
+    if (activeClientId) url.searchParams.set("client_id", activeClientId);
+    if (cachedAppVersion && !url.searchParams.has("app_version")) {
+      url.searchParams.set("app_version", cachedAppVersion);
+    }
+
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(url.toString(), { headers, signal });
+    } catch (error) {
+      throwIfAborted(signal);
+      if (attempt < MAX_FETCH_RETRIES - 1 && isRetryableNetworkError(error)) {
+        await sleepWithSignal(Math.min(400 * 2 ** attempt, 3000), signal);
+        continue;
+      }
+      throw error;
+    }
+
+    if (response.ok) return { response, clientId: activeClientId };
+
+    if (response.status === 401 && allowClientIdRefresh && activeClientId && !refreshedClientId) {
+      refreshedClientId = true;
+      const staleId = activeClientId;
+      invalidateClientId(staleId);
+      const freshClientId = await getClientId(true, signal).catch((err) => fallbackUnlessAborted(err, signal, null));
+      if (freshClientId && freshClientId !== staleId) {
+        activeClientId = freshClientId;
+        attempt -= 1;
+        continue;
+      }
+    }
+
+    if (isRetryableStatus(response.status) && attempt < MAX_FETCH_RETRIES - 1) {
+      const retryAfter = parseRetryAfterMs(response);
+      await sleepWithSignal(retryAfter !== null ? retryAfter : Math.min(500 * 2 ** attempt, 4000), signal);
+      continue;
+    }
+
+    const err: ApiError = new Error(`API error ${response.status}`);
+    err.status = response.status;
+    err.endpoint = url.toString();
+    throw err;
+  }
+
+  const err: ApiError = new Error("API request failed after retries");
+  err.endpoint = rawUrl;
+  throw err;
+}
+
+const fetchJson = async <T = unknown>(url: string, token: string | null, signal?: AbortSignal, clientId?: string | null): Promise<T> =>
+  (await (await fetchApiResponse(url, { token, clientId, signal })).response.json()) as T;
+
+function appendSecretToken(url: URL, secretToken: string | null | undefined) {
+  if (secretToken && !url.searchParams.has("secret_token")) url.searchParams.set("secret_token", secretToken);
+}
+
+function extractSecretTokenFromUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.searchParams.get("secret_token") || parsed.pathname.split("/").filter(Boolean).find((p) => p.startsWith("s-")) || null;
+  } catch {
+    return null;
+  }
+}
+
+// ---- SOUNDCLOUD COLLECTION FETCHING ----
+
+async function fetchAllTracks(
+  endpoint: string,
+  token: string | null,
+  clientId: string,
+  signal?: AbortSignal,
+  options: { secretToken?: string | null; onPage?: (totalCount: number) => void } = {}
+): Promise<ScCollectionItem[]> {
+  const accumulated: ScCollectionItem[] = [];
+  const seenNextHrefs = new Set<string>();
+  let nextEndpoint: string | null = endpoint;
+  let activeClientId = clientId;
+
+  for (let page = 0; nextEndpoint && page < MAX_PAGINATION_PAGES; page += 1) {
+    throwIfAborted(signal);
+    if (seenNextHrefs.has(nextEndpoint)) break;
+    seenNextHrefs.add(nextEndpoint);
+
     const url = new URL(nextEndpoint);
-    if (!url.searchParams.has("client_id")) url.searchParams.set("client_id", clientId);
+    if (!url.searchParams.has("client_id")) url.searchParams.set("client_id", activeClientId);
     if (!url.searchParams.has("limit")) url.searchParams.set("limit", "200");
     if (!url.searchParams.has("linked_partitioning")) url.searchParams.set("linked_partitioning", "1");
-    if (!url.searchParams.has("app_version") && APP_VERSION_HINT) {
-      url.searchParams.set("app_version", APP_VERSION_HINT);
-    }
+    appendSecretToken(url, options.secretToken);
 
-    const response = await fetch(url.toString(), { headers, signal });
-    if (!response.ok) {
-      const err: ApiError = new Error(`API error ${response.status}`);
-      err.status = response.status;
-      err.endpoint = url.toString();
-      throw err;
-    }
+    const { response, clientId: updatedClientId } = await fetchApiResponse(url.toString(), { token, clientId: activeClientId, signal });
+    if (updatedClientId) activeClientId = updatedClientId;
 
-    const data = await response.json();
-    // Handle different response structures (playlists have .tracks, collections have .collection)
-    const tracks = (data.collection || data.tracks || []).map((item: any) => item.track || item);
-    accumulated.push(...tracks);
-    nextEndpoint = data.next_href || null;
+    const data = (await response.json()) as ScCollectionResponse;
+    const items = (data.collection || data.tracks || []).map((item) => (item?.track ? (item.track as ScCollectionItem) : item));
+    accumulated.push(...items);
+    options.onPage?.(accumulated.length);
+    nextEndpoint = typeof data.next_href === "string" && data.next_href ? data.next_href : null;
   }
-
   return accumulated;
 }
 
@@ -586,59 +949,48 @@ async function tryFetchAll(
   endpoints: Array<string | null | undefined>,
   token: string | null,
   clientId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { secretToken?: string | null; onPage?: (totalCount: number) => void } = {}
 ) {
   let lastError: unknown = null;
   for (const endpoint of endpoints) {
     if (!endpoint) continue;
     try {
-      const items = await fetchAllTracks(endpoint, token, clientId, signal);
+      const items = await fetchAllTracks(endpoint, token, clientId, signal, options);
       return { items, endpoint };
     } catch (e) {
       throwIfAborted(signal);
       lastError = e;
-      const apiError = toApiError(e);
-      if (apiError?.status === 404) continue;
-      if (apiError?.status === 401 || apiError?.status === 403) continue;
+      const status = toApiError(e)?.status;
+      if (status === 404 || status === 401 || status === 403) continue;
     }
   }
   throw lastError || new Error("All endpoints failed");
 }
 
-async function fetchJson(url: string, token: string | null, signal?: AbortSignal) {
-  const headers = createAuthHeaders(token);
-  const res = await fetch(url, { headers, signal });
-  if (!res.ok) {
-    const err: ApiError = new Error(`API error ${res.status}`);
-    err.status = res.status;
-    err.endpoint = url;
-    throw err;
-  }
-  return res.json();
-}
-
-function extractPlaylistId(input: any): number | null {
+function extractPlaylistId(input: unknown): number | null {
   if (!input) return null;
-  if (typeof input === "number") return input;
+  if (typeof input === "number" && Number.isFinite(input)) return input;
   if (typeof input === "string") {
     const match = input.match(/\/playlists\/(\d+)/);
-    if (match?.[1]) return Number(match[1]);
-    return null;
+    return match?.[1] ? Number(match[1]) : null;
   }
   if (typeof input === "object") {
-    if (input.id) return Number(input.id);
-    const uri = input.uri;
-    if (typeof uri === "string") return extractPlaylistId(uri);
+    const rec = input as { id?: unknown; uri?: unknown };
+    if (typeof rec.id === "number" && Number.isFinite(rec.id)) return rec.id;
+    if (typeof rec.id === "string" && /^\d+$/.test(rec.id)) return Number(rec.id);
+    if (typeof rec.uri === "string") return extractPlaylistId(rec.uri);
   }
   return null;
 }
 
 async function fetchPlaylistDetails(
-  playlistIdOrUri: any,
+  playlistIdOrUri: number | string | null | undefined,
   token: string | null,
   clientId: string,
-  signal?: AbortSignal
-) {
+  signal?: AbortSignal,
+  secretToken?: string | null
+): Promise<ScPlaylist | null> {
   if (!playlistIdOrUri) return null;
   const maybeId = extractPlaylistId(playlistIdOrUri);
   const url = new URL(
@@ -647,9 +999,9 @@ async function fetchPlaylistDetails(
       : `https://api-v2.soundcloud.com/playlists/${maybeId || playlistIdOrUri}`
   );
   if (!url.searchParams.has("client_id")) url.searchParams.set("client_id", clientId);
-  if (APP_VERSION_HINT && !url.searchParams.has("app_version")) url.searchParams.set("app_version", APP_VERSION_HINT);
   if (!url.searchParams.has("representation")) url.searchParams.set("representation", "full");
-  return fetchJson(url.toString(), token, signal);
+  appendSecretToken(url, secretToken);
+  return fetchJson<ScPlaylist>(url.toString(), token, signal, clientId);
 }
 
 async function fetchPlaylistTracksOffset(
@@ -657,168 +1009,223 @@ async function fetchPlaylistTracksOffset(
   token: string | null,
   clientId: string,
   expectedCount: number | null,
-  signal?: AbortSignal
-) {
-  const seen = new Set();
-  let offset = 0;
+  signal?: AbortSignal,
+  secretToken?: string | null
+): Promise<ScTrack[]> {
+  const seen = new Set<string>();
+  const results: ScTrack[] = [];
   const limit = 200;
-  const results: any[] = [];
+  let offset = 0;
 
-  while (true) {
+  for (let pageNum = 0; pageNum < MAX_PAGINATION_PAGES; pageNum += 1) {
     throwIfAborted(signal);
     const url = new URL(endpoint);
     if (!url.searchParams.has("client_id")) url.searchParams.set("client_id", clientId);
     url.searchParams.set("limit", String(limit));
     url.searchParams.set("offset", String(offset));
     url.searchParams.set("linked_partitioning", "1");
-    if (APP_VERSION_HINT && !url.searchParams.has("app_version")) url.searchParams.set("app_version", APP_VERSION_HINT);
+    appendSecretToken(url, secretToken);
 
-    const data = await fetchJson(url.toString(), token, signal);
-    const page = (data?.collection || data?.tracks || []).map((item: any) => item.track || item);
+    const data = await fetchJson<ScCollectionResponse>(url.toString(), token, signal, clientId);
+    const page = (data?.collection || data?.tracks || []).map((item) => (item?.track || item) as ScTrack);
     if (!page.length) break;
 
     let added = 0;
     for (const item of page) {
-      const key =
-        item?.id ? `id:${item.id}` :
-        item?.permalink_url ? `url:${item.permalink_url}` :
-        item?.uri ? `uri:${item.uri}` :
-        null;
+      const key = item?.id ? `id:${item.id}` : item?.permalink_url ? `url:${item.permalink_url}` : item?.uri ? `uri:${item.uri}` : null;
       if (!key || seen.has(key)) continue;
       seen.add(key);
       results.push(item);
       added += 1;
     }
-
-    if (added === 0) break;
+    if (added === 0 || page.length < limit || (expectedCount && results.length >= expectedCount)) break;
     offset += page.length;
-    if (expectedCount && results.length >= expectedCount) break;
-    if (page.length < limit) break;
   }
-
   return results;
 }
 
+async function hydrateStubTracks(tracks: ScTrack[], token: string | null, clientId: string, signal?: AbortSignal): Promise<ScTrack[]> {
+  const stubIds = Array.from(
+    new Set(tracks.filter((t) => t && typeof t.id === "number" && Number.isFinite(t.id) && (!t.permalink_url || !t.title)).map((t) => t.id as number))
+  );
+  if (!stubIds.length) return tracks;
+
+  const batches: number[][] = [];
+  for (let i = 0; i < stubIds.length; i += TRACK_HYDRATE_BATCH_SIZE) batches.push(stubIds.slice(i, i + TRACK_HYDRATE_BATCH_SIZE));
+
+  const hydratedById = new Map<number, ScTrack>();
+  await mapWithConcurrency(batches, PLAYABLE_URL_RESOLVE_CONCURRENCY, async (batch) => {
+    try {
+      const url = new URL("https://api-v2.soundcloud.com/tracks");
+      url.searchParams.set("ids", batch.join(","));
+      url.searchParams.set("client_id", clientId);
+      const data = await fetchJson<ScTrack[] | ScCollectionResponse>(url.toString(), token, signal, clientId);
+      const list = Array.isArray(data) ? data : data?.collection || [];
+      for (const item of list) {
+        const resolved = ((item as ScCollectionItem)?.track || item) as ScTrack;
+        if (typeof resolved?.id === "number" && Number.isFinite(resolved.id)) {
+          hydratedById.set(resolved.id, resolved);
+          if (typeof resolved.permalink_url === "string" && resolved.permalink_url.startsWith("http")) {
+            cachePlayableUrl(`https://api-v2.soundcloud.com/tracks/${resolved.id}`, resolved.permalink_url);
+          }
+        }
+      }
+    } catch (error) {
+      throwIfAborted(signal);
+      console.warn(LOG_PREFIX, "Batch track hydration failed:", errorMessage(error));
+    }
+  }, signal);
+
+  if (!hydratedById.size) return tracks;
+  return tracks.map((t) => (typeof t?.id === "number" && hydratedById.has(t.id) ? { ...t, ...hydratedById.get(t.id) } : t));
+}
+
 async function fetchPlaylistTracks(
-  playlistData: any,
+  playlistData: ScPlaylist,
   token: string | null,
   clientId: string,
   triedDetails = false,
-  signal?: AbortSignal
-) {
-  const trackCount = Number.isFinite(playlistData?.track_count) ? playlistData.track_count : null;
-  const embedded = Array.isArray(playlistData?.tracks) ? playlistData.tracks : null;
+  signal?: AbortSignal,
+  secretToken?: string | null
+): Promise<ScTrack[]> {
+  const effectiveSecret = secretToken || playlistData?.secret_token || null;
+  const trackCount = typeof playlistData?.track_count === "number" && Number.isFinite(playlistData.track_count) ? playlistData.track_count : null;
+  const embedded: ScTrack[] | null = Array.isArray(playlistData?.tracks)
+    ? playlistData.tracks.map((item) => ("track" in item && item.track ? item.track : item) as ScTrack)
+    : null;
 
-  const tracksUri = playlistData?.tracks_uri;
-  let playlistId = playlistData?.id;
-  const playlistUri = playlistData?.uri;
-
-  if (!playlistId && typeof playlistUri === "string") {
-    playlistId = extractPlaylistId(playlistUri);
+  if (embedded && embedded.length > 0 && (trackCount === null || embedded.length >= trackCount)) {
+    const hydrated = await hydrateStubTracks(embedded, token, clientId, signal);
+    if (hydrated.some((t) => !!normalizeTrackUrl(t))) {
+      log("Playlist using embedded tracks", { count: hydrated.length, trackCount });
+      return hydrated;
+    }
   }
 
+  const playlistUri = playlistData?.uri;
+  const playlistId = playlistData?.id || (typeof playlistUri === "string" ? extractPlaylistId(playlistUri) || undefined : undefined);
   const candidates = [
-    tracksUri,
+    playlistData?.tracks_uri,
     playlistId ? `https://api-v2.soundcloud.com/playlists/${playlistId}/tracks` : null,
     playlistUri ? `${playlistUri.replace(/\/$/, "")}/tracks` : null,
   ];
 
   try {
-    const { items, endpoint } = await tryFetchAll(candidates, token, clientId, signal);
+    const { items, endpoint } = await tryFetchAll(candidates, token, clientId, signal, { secretToken: effectiveSecret });
     if (trackCount && items.length < trackCount) {
-      const offsetItems = await fetchPlaylistTracksOffset(endpoint, token, clientId, trackCount, signal);
-      if (offsetItems.length) {
-        log("Playlist tracks fetched (offset)", { endpoint, count: offsetItems.length });
-        return offsetItems;
-      }
+      const offsetItems = await fetchPlaylistTracksOffset(endpoint, token, clientId, trackCount, signal, effectiveSecret);
+      if (offsetItems.length) return hydrateStubTracks(offsetItems, token, clientId, signal);
     }
-    log("Playlist tracks fetched", { endpoint, count: items.length, trackCount });
-    return items;
+    return hydrateStubTracks(items as ScTrack[], token, clientId, signal);
   } catch (e) {
     throwIfAborted(signal);
     if (!triedDetails && (playlistId || playlistUri)) {
       try {
-        const details = await fetchPlaylistDetails(playlistId || playlistUri, token, clientId, signal);
-        if (details) return fetchPlaylistTracks(details, token, clientId, true, signal);
+        const details = await fetchPlaylistDetails(playlistId || playlistUri, token, clientId, signal, effectiveSecret);
+        if (details) return fetchPlaylistTracks(details, token, clientId, true, signal, effectiveSecret);
       } catch (detailErr) {
         throwIfAborted(signal);
         console.warn(LOG_PREFIX, "Playlist detail fetch failed:", errorMessage(detailErr));
       }
     }
-
-    if (embedded && embedded.length > 5 && (trackCount === null || embedded.length >= trackCount)) {
-      log("Playlist using embedded tracks", { count: embedded.length });
-      return embedded;
-    }
+    if (embedded && embedded.length > 0) return hydrateStubTracks(embedded, token, clientId, signal);
     throw e;
   }
 }
 
-async function resolveMe(token: string | null, signal?: AbortSignal) {
+async function resolveMe(token: string | null, signal?: AbortSignal): Promise<ScUser> {
   if (!token) throw new Error("Login required for /you (no oauth_token cookie)");
-  const res = await fetch("https://api-v2.soundcloud.com/me", {
-    headers: {
-      Authorization: `OAuth ${token}`,
-      "Content-Type": "application/json",
-    },
+  const { response } = await fetchApiResponse("https://api-v2.soundcloud.com/me", {
+    token,
+    headers: { "Content-Type": "application/json" },
     signal,
+    allowClientIdRefresh: false,
   });
-  if (!res.ok) throw new Error(`Failed to resolve /me (${res.status})`);
-  return res.json();
+  return (await response.json()) as ScUser;
 }
 
-async function resolveResource(url: string, clientId: string, token: string | null, signal?: AbortSignal) {
-  const resolveUrl = new URL("https://api-v2.soundcloud.com/resolve");
-  resolveUrl.searchParams.set("url", url);
-  resolveUrl.searchParams.set("client_id", clientId);
-  if (APP_VERSION_HINT) resolveUrl.searchParams.set("app_version", APP_VERSION_HINT);
-
-  const headers = createAuthHeaders(token);
-  const res = await fetch(resolveUrl.toString(), { headers, signal });
-  if (!res.ok) throw new Error(`Resolve failed ${res.status} for ${url}`);
-  return res.json();
-}
-
-async function resolveUserIdFromUrl(
-  inputUrl: string,
+async function resolveResource<T = Record<string, unknown>>(
+  url: string,
   clientId: string,
   token: string | null,
   signal?: AbortSignal
-) {
-  if (!inputUrl) throw new Error("Missing url");
-  const cleanUrl = String(inputUrl).split("?")[0];
+): Promise<T> {
+  const resolveUrl = new URL("https://api-v2.soundcloud.com/resolve");
+  resolveUrl.searchParams.set("url", url);
+  resolveUrl.searchParams.set("client_id", clientId);
+  return (await (await fetchApiResponse(resolveUrl.toString(), { token, clientId, signal })).response.json()) as T;
+}
 
-  if (cleanUrl.includes("/you/") || cleanUrl.endsWith("/you")) {
+function isYouUrl(rawUrl: string): boolean {
+  try {
+    const pathname = new URL(rawUrl).pathname.toLowerCase();
+    return pathname === "/you" || pathname.startsWith("/you/");
+  } catch {
+    const clean = String(rawUrl).split(/[?#]/)[0].toLowerCase();
+    return clean.includes("/you/") || clean.endsWith("/you");
+  }
+}
+
+async function resolveUserIdFromUrl(inputUrl: string, clientId: string, token: string | null, signal?: AbortSignal): Promise<number> {
+  if (!inputUrl) throw new Error("Missing url");
+  if (isYouUrl(inputUrl)) {
     const me = await resolveMe(token, signal);
     if (!me?.id) throw new Error("Unable to resolve /me");
     return me.id;
   }
 
-  const profileUrl = cleanUrl.replace(/\/(likes|reposts|tracks|recommended|sets)\/?$/, "");
-  const resolved = await resolveResource(profileUrl, clientId, token, signal);
+  let profileUrl = String(inputUrl).split(/[?#]/)[0];
+  try {
+    const parsed = new URL(inputUrl);
+    profileUrl = `${parsed.origin}${parsed.pathname.replace(/\/(likes|reposts|tracks|recommended|sets|albums|popular-tracks)\/?$/i, "")}`;
+  } catch {
+    profileUrl = profileUrl.replace(/\/(likes|reposts|tracks|recommended|sets|albums|popular-tracks)\/?$/i, "");
+  }
+
+  const resolved = await resolveResource<{ id?: number; user_id?: number; creator?: { id?: number } }>(profileUrl, clientId, token, signal);
   const userId = resolved?.id || resolved?.user_id || resolved?.creator?.id;
   if (!userId) throw new Error("Unable to resolve user id from url");
   return userId;
 }
 
+// ---- TRACK NORMALIZATION & SHUFFLING ----
+
+function randomInt(maxExclusive: number): number {
+  if (maxExclusive <= 1) return 0;
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const limit = 0xffffffff - ((0xffffffff + 1) % maxExclusive);
+    const buf = new Uint32Array(1);
+    let value = 0;
+    do { crypto.getRandomValues(buf); value = buf[0]; } while (value > limit);
+    return value % maxExclusive;
+  }
+  return Math.floor(Math.random() * maxExclusive);
+}
+
 function shuffleArray<T>(array: T[]): T[] {
   const copy = array.slice();
   for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = randomInt(i + 1);
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy;
 }
 
-function dedupeTracks(tracks: any[]): any[] {
-  const seen = new Set();
-  const unique: any[] = [];
+function filterPlayableTracks(tracks: ScTrack[]): ScTrack[] {
+  const valid = tracks.filter((t): t is ScTrack => !!t && Boolean(t.id || t.permalink_url || t.permalink || t.uri));
+  const unblocked = valid.filter((t) =>
+    !(t.policy && String(t.policy).toUpperCase() === "BLOCK") &&
+    t.streamable !== false &&
+    !(t.state && String(t.state).toLowerCase() === "failed")
+  );
+  return unblocked.length > 0 ? unblocked : valid;
+}
+
+function dedupeTracks(tracks: ScTrack[]): ScTrack[] {
+  const seen = new Set<string>();
+  const unique: ScTrack[] = [];
   for (const track of tracks || []) {
-    const key =
-      track?.id ? `id:${track.id}` :
-      track?.permalink_url ? `url:${track.permalink_url}` :
-      track?.uri ? `uri:${track.uri}` :
-      null;
+    const key = track?.id ? `id:${track.id}` : track?.permalink_url ? `url:${track.permalink_url}` : track?.uri ? `uri:${track.uri}` : null;
     if (!key || seen.has(key)) continue;
     seen.add(key);
     unique.push(track);
@@ -826,30 +1233,20 @@ function dedupeTracks(tracks: any[]): any[] {
   return unique;
 }
 
-function normalizeTrackUrl(track: any): string | null {
-  const permalinkUrl = track?.permalink_url;
-  if (typeof permalinkUrl === "string" && permalinkUrl.startsWith("http")) return permalinkUrl;
-
-  const permalink = track?.permalink;
-  if (typeof permalink === "string" && permalink) {
-    if (permalink.startsWith("http")) return permalink;
-    if (permalink.includes("/")) return `https://soundcloud.com/${permalink.replace(/^\//, "")}`;
-    const userPermalink = track?.user?.permalink;
-    if (userPermalink) return `https://soundcloud.com/${userPermalink}/${permalink}`;
+function normalizeTrackUrl(track: ScTrack | null | undefined): string | null {
+  if (typeof track?.permalink_url === "string" && track.permalink_url.startsWith("http")) return track.permalink_url;
+  if (typeof track?.permalink === "string" && track.permalink) {
+    if (track.permalink.startsWith("http")) return track.permalink;
+    if (track.permalink.includes("/")) return `https://soundcloud.com/${track.permalink.replace(/^\//, "")}`;
+    if (track?.user?.permalink) return `https://soundcloud.com/${track.user.permalink}/${track.permalink}`;
   }
-
-  const uri = track?.uri;
-  if (typeof uri === "string" && uri.startsWith("http")) return uri;
-
-  const id = track?.id;
-  if (Number.isFinite(id)) return `https://api-v2.soundcloud.com/tracks/${id}`;
-
+  if (typeof track?.uri === "string" && track.uri.startsWith("http")) return track.uri;
+  if (typeof track?.id === "number" && Number.isFinite(track.id)) return `https://api-v2.soundcloud.com/tracks/${track.id}`;
   const urn = track?.urn || track?.uri;
   if (typeof urn === "string") {
     const match = urn.match(/soundcloud:tracks:(\d+)/);
     if (match?.[1]) return `https://api-v2.soundcloud.com/tracks/${match[1]}`;
   }
-
   return null;
 }
 
@@ -861,7 +1258,6 @@ async function mapWithConcurrency<T, R>(
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let nextIndex = 0;
-
   async function worker() {
     while (true) {
       throwIfAborted(signal);
@@ -870,58 +1266,39 @@ async function mapWithConcurrency<T, R>(
       results[index] = await fn(items[index], index);
     }
   }
-
-  const workerCount = Math.max(1, Math.min(limit, items.length));
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, () => worker()));
   return results;
 }
 
-function extractPlaylistApiUrl(item: any): string | null {
+function extractPlaylistApiUrl(item: ScCollectionItem | null | undefined): string | null {
   const candidate = item?.playlist || item?.set || item;
   const uri = candidate?.uri;
   if (typeof uri === "string" && uri.includes("api-v2.soundcloud.com/")) {
     if (uri.includes("/playlists/")) return uri;
     if (uri.includes("/sets/")) return uri.replace("/sets/", "/playlists/");
   }
-  const id = candidate?.id;
-  if (id) return `https://api-v2.soundcloud.com/playlists/${id}`;
-  return null;
+  return candidate?.id ? `https://api-v2.soundcloud.com/playlists/${candidate.id}` : null;
 }
 
 async function toPlayableSoundCloudUrl(url: string, signal?: AbortSignal): Promise<string | null> {
   if (!url) return null;
   if (playableUrlCache.has(url)) return playableUrlCache.get(url) || null;
-
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return null; }
 
   const hostname = (parsed.hostname || "").toLowerCase();
-
-  // Resolve api-v2 track URLs to a public permalink URL before navigation.
   if (hostname === "api-v2.soundcloud.com" && parsed.pathname.startsWith("/tracks/")) {
     try {
-      const parts = parsed.pathname.split("/").filter(Boolean);
-      const trackId = parts[1];
+      const trackId = parsed.pathname.split("/").filter(Boolean)[1];
       if (!trackId || !/^\d+$/.test(trackId)) return null;
-
-      const clientId = await getClientId(false, signal)
-        .catch((error) => fallbackUnlessAborted(error, signal, null));
-      const token = await getAuthToken(signal)
-        .catch((error) => fallbackUnlessAborted(error, signal, null));
+      const clientId = await getClientId(false, signal).catch((e) => fallbackUnlessAborted(e, signal, null));
+      const token = await getAuthToken(signal).catch((e) => fallbackUnlessAborted(e, signal, null));
       const apiUrl = new URL(`https://api-v2.soundcloud.com/tracks/${trackId}`);
-      if (clientId && !apiUrl.searchParams.has("client_id")) apiUrl.searchParams.set("client_id", clientId);
-      if (APP_VERSION_HINT && !apiUrl.searchParams.has("app_version")) apiUrl.searchParams.set("app_version", APP_VERSION_HINT);
-      const headers = createAuthHeaders(token);
-      const res = await fetch(apiUrl.toString(), { headers, signal });
-      if (!res.ok) return null;
-      const data = await res.json();
-      const permalinkUrl = data?.permalink_url;
+      if (clientId) apiUrl.searchParams.set("client_id", clientId);
+      const { response } = await fetchApiResponse(apiUrl.toString(), { token, clientId, signal });
+      const permalinkUrl = ((await response.json()) as ScTrack)?.permalink_url;
       if (typeof permalinkUrl === "string" && permalinkUrl.startsWith("http")) {
-        playableUrlCache.set(url, permalinkUrl);
+        cachePlayableUrl(url, permalinkUrl);
         return permalinkUrl;
       }
       return null;
@@ -932,12 +1309,9 @@ async function toPlayableSoundCloudUrl(url: string, signal?: AbortSignal): Promi
     }
   }
 
-  // Allow normal SoundCloud pages (soundcloud.com + non-API subdomains like m.soundcloud.com/on.soundcloud.com).
   if (hostname === "soundcloud.com" || (hostname.endsWith(".soundcloud.com") && hostname !== "api-v2.soundcloud.com")) {
-    playableUrlCache.set(url, url);
     return url;
   }
-
   return null;
 }
 
@@ -945,19 +1319,19 @@ async function preResolvePlayableQueueEntries(entries: QueueEntry[], signal?: Ab
   const uniqueUrls = Array.from(new Set(entries.map((entry) => entry?.url).filter(Boolean)));
   if (!uniqueUrls.length) return [];
 
-  const resolvedUnique = await mapWithConcurrency(
-    uniqueUrls,
-    PLAYABLE_URL_RESOLVE_CONCURRENCY,
-    async (url) => (await toPlayableSoundCloudUrl(url, signal)) || url,
-    signal
-  );
+  const apiUrls = uniqueUrls.filter((u) => u.startsWith("https://api-v2.soundcloud.com/tracks/"));
+  const resolvedMap = new Map<string, string>();
+  if (apiUrls.length) {
+    const resolvedApi = await mapWithConcurrency(
+      apiUrls,
+      PLAYABLE_URL_RESOLVE_CONCURRENCY,
+      async (url) => (await toPlayableSoundCloudUrl(url, signal)) || url,
+      signal
+    );
+    apiUrls.forEach((url, index) => resolvedMap.set(url, resolvedApi[index] || url));
+  }
 
-  const resolvedMap = new Map();
-  uniqueUrls.forEach((url, index) => {
-    resolvedMap.set(url, resolvedUnique[index] || url);
-  });
-
-  const seenResolved = new Set();
+  const seenResolved = new Set<string>();
   const resolvedEntries: QueueEntry[] = [];
   for (const entry of entries) {
     const safeEntry = sanitizeQueueEntry(entry);
@@ -965,83 +1339,66 @@ async function preResolvePlayableQueueEntries(entries: QueueEntry[], signal?: Ab
     const resolvedUrl = resolvedMap.get(safeEntry.url) || safeEntry.url;
     if (!resolvedUrl || seenResolved.has(resolvedUrl)) continue;
     seenResolved.add(resolvedUrl);
-    resolvedEntries.push({
-      ...safeEntry,
-      url: resolvedUrl,
-    });
+    resolvedEntries.push({ ...safeEntry, url: resolvedUrl });
   }
-
   return resolvedEntries;
 }
 
+// ---- PLAYBACK CONTROL ----
+
 async function tryPlayViaContentNavigation(tabId: number, entry: QueueEntry, signal?: AbortSignal) {
   throwIfAborted(signal);
-  const resp = await tabsSendMessage(tabId, {
-    action: "NAVIGATE_AND_PLAY",
-    url: entry.url,
-    title: entry.title,
-  });
+  const resp = await tabsSendMessage(tabId, { action: "NAVIGATE_AND_PLAY", url: entry.url, title: entry.title });
   throwIfAborted(signal);
-  if (resp?.ok === true) return true;
-  log("Native DOM navigation was not confirmed; keeping the current document loaded", {
-    tabId,
-    url: entry.url,
-    error: resp?.error || resp || null,
-  });
-  return false;
+  if (resp?.ok === true) return { ok: true, tabUnavailable: false };
+  const errText = resp?.error || (typeof resp === "string" ? resp : undefined);
+  log("Native DOM navigation was not confirmed; keeping the current document loaded", { tabId, url: entry.url, error: errText || resp || null });
+  return { ok: false, tabUnavailable: isTabCommunicationError(errText) };
 }
 
-async function playNextInQueue(
-  tabId: number | null,
-  signal?: AbortSignal
-) {
+async function playNextInQueue(tabId: number | null, signal?: AbortSignal, consecutiveFailures = 0): Promise<boolean> {
   throwIfAborted(signal);
   const targetTabId = tabId || activeTabId;
-  if (!targetTabId || !playbackQueue.length || currentIndex >= playbackQueue.length) return;
+  if (!targetTabId || !playbackQueue.length || currentIndex >= playbackQueue.length) return false;
   const url = playbackQueue[currentIndex]?.url;
   if (!url) {
-    console.warn("Missing URL at index, skipping", currentIndex);
     await commitPlaybackPosition(currentIndex + 1, signal);
-    await playNextInQueue(targetTabId, signal);
-    return;
+    return playNextInQueue(targetTabId, signal, consecutiveFailures);
   }
 
   const playableUrl = await toPlayableSoundCloudUrl(url, signal);
   throwIfAborted(signal);
   if (!playableUrl) {
-    console.warn("Unplayable URL, skipping", url);
     await commitPlaybackPosition(currentIndex + 1, signal);
-    await playNextInQueue(targetTabId, signal);
-    return;
+    return playNextInQueue(targetTabId, signal, consecutiveFailures);
   }
-
-  if (playableUrl !== url) {
-    await commitPlayableQueueUrl(currentIndex, playableUrl, signal);
-  }
+  if (playableUrl !== url) await commitPlayableQueueUrl(currentIndex, playableUrl, signal);
 
   throwIfAborted(signal);
   log("Navigate through native page DOM", { tabId: targetTabId, index: currentIndex, url: playableUrl });
   const entry = playbackQueue[currentIndex];
-  if (entry) await tryPlayViaContentNavigation(targetTabId, entry, signal);
-}
+  if (!entry) return false;
 
-function shouldIgnoreTrackFinished() {
-  const now = Date.now();
-  if (now - lastAdvanceAt < 1500) return true;
+  const navResult = await tryPlayViaContentNavigation(targetTabId, entry, signal);
+  if (navResult.ok) return true;
+
+  if (!navResult.tabUnavailable && currentIndex + 1 < playbackQueue.length && consecutiveFailures + 1 < MAX_CONSECUTIVE_PLAYBACK_FAILURES) {
+    log("Track navigation failed; auto-skipping to next track", { failedIndex: currentIndex, consecutiveFailures: consecutiveFailures + 1 });
+    await commitPlaybackPosition(currentIndex + 1, signal);
+    markAdvanced();
+    await notifyActiveTabState(signal);
+    return playNextInQueue(targetTabId, signal, consecutiveFailures + 1);
+  }
   return false;
 }
 
-function markAdvanced() {
-  lastAdvanceAt = Date.now();
-}
+const shouldIgnoreTrackFinished = () => Date.now() - lastAdvanceAt < 1500;
+const markAdvanced = () => { lastAdvanceAt = Date.now(); };
 
 function getStatusSnapshot(options: { requesterTabId?: number | null } = {}): StatusSnapshot {
   const isShuffling = playbackQueue.length > 0 && currentIndex < playbackQueue.length;
-  const requesterTabId = Number.isFinite(options?.requesterTabId) ? options.requesterTabId : null;
-  const isActiveTab =
-    requesterTabId === null ||
-    !Number.isFinite(activeTabId) ||
-    requesterTabId === activeTabId;
+  const requesterTabId = typeof options?.requesterTabId === "number" && Number.isFinite(options.requesterTabId) ? options.requesterTabId : null;
+  const isActiveTab = requesterTabId === null || activeTabId === null || !Number.isFinite(activeTabId) || requesterTabId === activeTabId;
   return {
     isShuffling,
     isActiveTab,
@@ -1049,6 +1406,9 @@ function getStatusSnapshot(options: { requesterTabId?: number | null } = {}): St
     currentIndex,
     activeTabId,
     currentEntry: playbackQueue[currentIndex] || null,
+    sourceLabel: currentSourceLabel,
+    autoReshuffle: autoReshuffleEnabled,
+    progress: currentProgress,
   };
 }
 
@@ -1056,467 +1416,475 @@ async function notifyActiveTabState(signal?: AbortSignal) {
   throwIfAborted(signal);
   const tabId = activeTabId;
   if (typeof tabId !== "number" || !Number.isFinite(tabId)) return;
-  await tabsSendMessage(tabId, {
-    action: "SC_SHUFFLE_STATE",
-    ...getStatusSnapshot({ requesterTabId: tabId }),
-  });
+  await tabsSendMessage(tabId, { action: "SC_SHUFFLE_STATE", ...getStatusSnapshot({ requesterTabId: tabId }) });
   throwIfAborted(signal);
 }
 
 async function stopShuffle() {
   const generation = beginQueueGeneration();
+  currentProgress = null;
   await hydratePlaybackState();
-  await commitPlaybackQueue([], 0, activeTabId, generation);
+  await commitPlaybackQueue([], 0, activeTabId, generation, null);
   await notifyActiveTabState();
 }
 
 async function playQueueIndex(tabId: number, index: number) {
   if (!playbackQueue.length) return { ok: false, error: "Queue is empty" };
-  if (!Number.isFinite(index) || index < 0 || index >= playbackQueue.length) {
-    return { ok: false, error: "Invalid queue index" };
-  }
-  await commitPlaybackPosition(index);
+  if (!Number.isFinite(index) || index < 0 || index >= playbackQueue.length) return { ok: false, error: "Invalid queue index" };
+  const stepSignal = beginPlaybackStep();
+  await commitPlaybackPosition(index, stepSignal, activeTabId ?? tabId);
   markAdvanced();
-  await notifyActiveTabState();
-  await playNextInQueue(tabId);
+  await notifyActiveTabState(stepSignal);
+  await playNextInQueue(tabId, stepSignal);
   return { ok: true, ...getStatusSnapshot({ requesterTabId: tabId }) };
+}
+
+async function skipQueueStep(delta: 1 | -1, senderTabId: number | null | undefined) {
+  if (!playbackQueue.length) return;
+  const stepSignal = beginPlaybackStep();
+  const nextIndex = delta > 0 ? Math.min(currentIndex + 1, playbackQueue.length - 1) : Math.max(currentIndex - 1, 0);
+  await commitPlaybackPosition(nextIndex, stepSignal);
+  markAdvanced();
+  await notifyActiveTabState(stepSignal);
+  await playNextInQueue(resolveTargetTabId(activeTabId, senderTabId), stepSignal);
+}
+
+async function reshuffleRemainingQueue(requesterTabId: number | null) {
+  if (playbackQueue.length <= currentIndex + 1) return { ok: true, ...getStatusSnapshot({ requesterTabId }) };
+  const generation = beginQueueGeneration();
+  const nextEntries = playbackQueue.slice(0, currentIndex + 1).concat(shuffleArray(playbackQueue.slice(currentIndex + 1)));
+  await commitPlaybackQueue(nextEntries, currentIndex, activeTabId, generation, currentSourceLabel);
+  await notifyActiveTabState();
+  return { ok: true, ...getStatusSnapshot({ requesterTabId }) };
+}
+
+async function takeOverActiveTab(newTabId: number) {
+  const previousTabId = activeTabId;
+  await commitPlaybackPosition(currentIndex, undefined, newTabId);
+  if (previousTabId !== null && previousTabId !== newTabId) {
+    void tabsSendMessage(previousTabId, { action: "SC_SHUFFLE_STATE", ...getStatusSnapshot({ requesterTabId: previousTabId }) });
+  }
+  await notifyActiveTabState();
+  return { ok: true, ...getStatusSnapshot({ requesterTabId: newTabId }) };
+}
+
+function formatContextSourceLabel(mode: ShuffleMode, url: string): string {
+  const labels: Record<ShuffleMode, string> = { likes: "Likes", tracks: "Tracks", reposts: "Reposts", all: "Profile Mix" };
+  if (isYouUrl(url)) return `Your ${labels[mode]}`;
+  try {
+    const slug = new URL(url).pathname.split("/").filter(Boolean)[0];
+    if (slug) return `${decodeURIComponent(slug)} · ${labels[mode]}`;
+  } catch {}
+  return labels[mode];
+}
+
+// ---- SHARED SHUFFLE JOB RUNNER ----
+
+async function runShuffleJob(params: {
+  requestTabId?: number | null;
+  sender: chrome.runtime.MessageSender;
+  sendResponse: (response: RuntimeResponse) => void;
+  failureLabel: string;
+  initialProgress: Omit<ShuffleProgress, "updatedAt">;
+  build: (ctx: {
+    token: string | null;
+    clientId: string;
+    signal: AbortSignal;
+    report: (progress: Omit<ShuffleProgress, "updatedAt">) => void;
+  }) => Promise<{
+    entries: QueueEntry[];
+    sourceLabel: string;
+    emptyError: string;
+    extraResponse: Partial<RuntimeResponse>;
+  }>;
+}) {
+  const generation = beginQueueGeneration();
+  const signal = getQueueGenerationSignal(generation);
+  let targetTabId: number | null = null;
+  try {
+    await hydratePlaybackState();
+    throwIfAborted(signal);
+    targetTabId = resolveTargetTabId(params.requestTabId, params.sender?.tab?.id, activeTabId);
+    const report = (progress: Omit<ShuffleProgress, "updatedAt">) => updateProgress(generation, targetTabId, progress);
+    report(params.initialProgress);
+
+    const token = await getAuthToken(signal);
+    const clientId = await getClientId(false, signal);
+    const built = await params.build({ token, clientId, signal, report });
+
+    const resolvedEntries = await preResolvePlayableQueueEntries(built.entries, signal);
+    const shuffledEntries = shuffleArray(resolvedEntries);
+    if (!shuffledEntries.length) throw new Error(built.emptyError);
+    if (!isCurrentQueueGeneration(generation)) {
+      params.sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
+      return;
+    }
+
+    updateProgress(generation, targetTabId, null);
+    await commitPlaybackQueue(shuffledEntries, 0, targetTabId, generation, built.sourceLabel);
+    markAdvanced();
+    await notifyActiveTabState(signal);
+    if (!isCurrentQueueGeneration(generation)) {
+      params.sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
+      return;
+    }
+    log("Shuffle started", { count: playbackQueue.length, tabId: activeTabId, ...built.extraResponse });
+    await playNextInQueue(targetTabId, signal);
+    throwIfAborted(signal);
+    params.sendResponse({ success: true, count: playbackQueue.length, ...built.extraResponse });
+  } catch (error) {
+    updateProgress(generation, targetTabId, null);
+    if (!isCurrentQueueGeneration(generation)) {
+      params.sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
+      return;
+    }
+    console.error(LOG_PREFIX, params.failureLabel, error);
+    params.sendResponse({ success: false, error: describeApiError(error) || params.failureLabel });
+  }
+}
+
+async function buildEntriesFromTracks(tracks: ScTrack[], token: string | null, clientId: string, signal: AbortSignal, hydrate = true) {
+  const unique = dedupeTracks(filterPlayableTracks(tracks));
+  const finalTracks = hydrate ? await hydrateStubTracks(unique, token, clientId, signal) : unique;
+  return finalTracks.map((track, index) => queueEntryFromTrack(track, index)).filter(isQueueEntry);
 }
 
 // ---- CORE LOGIC HANDLERS ----
 
-async function handleShuffleContext(
+function handleShuffleContext(
   request: StartShuffleContextRequest,
   sender: chrome.runtime.MessageSender,
   sendResponse: (response: RuntimeResponse) => void
 ) {
-  const generation = beginQueueGeneration();
-  const signal = getQueueGenerationSignal(generation);
-  try {
-    await hydratePlaybackState();
-    throwIfAborted(signal);
-    const targetTabId = resolveTargetTabId(request.tabId, sender?.tab?.id, activeTabId);
-    const token = await getAuthToken(signal);
-    const clientId = await getClientId(false, signal);
-    if (!request.url || !request.mode) throw new Error("Missing url or mode");
+  void runShuffleJob({
+    requestTabId: request.tabId,
+    sender,
+    sendResponse,
+    failureLabel: "Shuffle context failed",
+    initialProgress: { phase: "auth", message: "Preparing SoundCloud session..." },
+    async build({ token, clientId, signal, report }) {
+      if (!request.url || !request.mode) throw new Error("Missing url or mode");
+      report({ phase: "resolve", message: "Resolving profile..." });
+      const userId = await resolveUserIdFromUrl(request.url, clientId, token, signal);
+      const repostEndpoints = [
+        `https://api-v2.soundcloud.com/users/${userId}/track_reposts`,
+        `https://api-v2.soundcloud.com/users/${userId}/reposts`,
+        `https://api-v2.soundcloud.com/stream/users/${userId}/reposts`,
+      ];
+      const onPage = (fetchedCount: number) =>
+        report({ phase: "fetch", message: `Fetching ${request.mode}... (${fetchedCount} tracks)`, fetchedCount });
 
-    const userId = await resolveUserIdFromUrl(request.url, clientId, token, signal);
+      let flattened: ScTrack[] = [];
+      if (request.mode === "likes") {
+        flattened = (await fetchAllTracks(`https://api-v2.soundcloud.com/users/${userId}/track_likes`, token, clientId, signal, { onPage }))
+          .map((item) => (item?.track || item) as ScTrack);
+      } else if (request.mode === "tracks") {
+        flattened = (await fetchAllTracks(`https://api-v2.soundcloud.com/users/${userId}/tracks`, token, clientId, signal, { onPage }))
+          .map((item) => (item?.track || item) as ScTrack);
+      } else if (request.mode === "reposts") {
+        const { items } = await tryFetchAll(repostEndpoints, token, clientId, signal, { onPage });
+        flattened = items.map((item) => (item?.track || item) as ScTrack);
+      } else if (request.mode === "all") {
+        let tracksCount = 0;
+        let repostsCount = 0;
+        const reportMix = () =>
+          report({ phase: "fetch", message: `Fetching profile mix... (${tracksCount + repostsCount} tracks)`, fetchedCount: tracksCount + repostsCount });
+        const [tracksRaw, repostsRaw] = await Promise.all([
+          fetchAllTracks(`https://api-v2.soundcloud.com/users/${userId}/tracks`, token, clientId, signal, {
+            onPage: (c) => { tracksCount = c; reportMix(); },
+          }),
+          tryFetchAll(repostEndpoints, token, clientId, signal, {
+            onPage: (c) => { repostsCount = c; reportMix(); },
+          }).then((r) => r.items).catch((e) => fallbackUnlessAborted(e, signal, [] as ScCollectionItem[])),
+        ]);
+        flattened = tracksRaw.concat(repostsRaw).map((item) => (item?.track || item) as ScTrack);
+      } else {
+        throw new Error("Unknown mode");
+      }
 
-    let flattened: any[] = [];
+      return {
+        entries: await buildEntriesFromTracks(flattened, token, clientId, signal),
+        sourceLabel: formatContextSourceLabel(request.mode, request.url),
+        emptyError: "No playable track URLs found for context",
+        extraResponse: { mode: request.mode },
+      };
+    },
+  });
+}
 
-    if (request.mode === "likes") {
-      const endpoint = `https://api-v2.soundcloud.com/users/${userId}/track_likes`;
-      const rawItems = await fetchAllTracks(endpoint, token, clientId, signal);
-      flattened = rawItems.map((item) => item?.track || item);
-    } else if (request.mode === "tracks") {
-      const endpoint = `https://api-v2.soundcloud.com/users/${userId}/tracks`;
-      const rawItems = await fetchAllTracks(endpoint, token, clientId, signal);
-      flattened = rawItems.map((item) => item?.track || item);
-    } else if (request.mode === "reposts") {
-      const { items, endpoint } = await tryFetchAll(
+function handleShufflePlaylist(
+  request: StartShufflePlaylistRequest,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response: RuntimeResponse) => void
+) {
+  void runShuffleJob({
+    requestTabId: request.tabId,
+    sender,
+    sendResponse,
+    failureLabel: "Shuffle playlist failed",
+    initialProgress: { phase: "resolve", message: "Loading playlist..." },
+    async build({ token, clientId, signal, report }) {
+      if (!request.url) throw new Error("No playlist URL provided");
+      const urlSecretToken = extractSecretTokenFromUrl(request.url);
+      const playlistData = await resolveResource<ScPlaylist>(request.url, clientId, token, signal);
+      const secretToken = playlistData?.secret_token || urlSecretToken;
+
+      const hasAllEmbedded =
+        Array.isArray(playlistData?.tracks) &&
+        playlistData.tracks.length > 0 &&
+        (typeof playlistData.track_count !== "number" || playlistData.tracks.length >= playlistData.track_count);
+
+      const details = hasAllEmbedded
+        ? playlistData
+        : (await fetchPlaylistDetails(playlistData?.id || playlistData?.uri, token, clientId, signal, secretToken)
+            .catch((e) => fallbackUnlessAborted(e, signal, null))) || playlistData;
+
+      report({ phase: "fetch", message: `Hydrating ${playlistData.title || "playlist"}...` });
+      const tracks = await fetchPlaylistTracks(details, token, clientId, !hasAllEmbedded, signal, secretToken);
+      return {
+        entries: await buildEntriesFromTracks(tracks, token, clientId, signal, false),
+        sourceLabel: playlistData.title ? `Playlist: ${playlistData.title}` : "Playlist",
+        emptyError: "No playable track URLs found in playlist",
+        extraResponse: { mode: "playlist", title: playlistData.title },
+      };
+    },
+  });
+}
+
+function handleShufflePlaylists(
+  request: StartShufflePlaylistsRequest,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response: RuntimeResponse) => void
+) {
+  void runShuffleJob({
+    requestTabId: request.tabId,
+    sender,
+    sendResponse,
+    failureLabel: "Shuffle playlists failed",
+    initialProgress: { phase: "resolve", message: "Collecting playlists..." },
+    async build({ token, clientId, signal, report }) {
+      if (!request.url) throw new Error("Missing url");
+      const userId = await resolveUserIdFromUrl(request.url, clientId, token, signal);
+      const { items: playlists } = await tryFetchAll(
         [
-          `https://api-v2.soundcloud.com/users/${userId}/track_reposts`,
-          `https://api-v2.soundcloud.com/users/${userId}/reposts`,
-          `https://api-v2.soundcloud.com/stream/users/${userId}/reposts`,
+          `https://api-v2.soundcloud.com/users/${userId}/playlists_without_albums`,
+          `https://api-v2.soundcloud.com/users/${userId}/playlists`,
+          `https://api-v2.soundcloud.com/users/${userId}/sets`,
         ],
         token,
         clientId,
         signal
       );
-      log("Reposts fetched", { endpoint, count: items.length });
-      flattened = items.map((item) => item?.track || item);
-    } else if (request.mode === "all") {
-      const tracksEndpoint = `https://api-v2.soundcloud.com/users/${userId}/tracks`;
-      const tracksPromise = fetchAllTracks(tracksEndpoint, token, clientId, signal);
-      const repostsPromise = tryFetchAll(
-        [
-          `https://api-v2.soundcloud.com/users/${userId}/track_reposts`,
-          `https://api-v2.soundcloud.com/users/${userId}/reposts`,
-          `https://api-v2.soundcloud.com/stream/users/${userId}/reposts`,
-        ],
-        token,
-        clientId,
-        signal
-      ).then((r) => r.items).catch((error) => fallbackUnlessAborted(error, signal, []));
-      const [tracksRaw, repostsRaw] = await Promise.all([tracksPromise, repostsPromise]);
-      flattened = tracksRaw.concat(repostsRaw).map((item) => item?.track || item);
-    } else {
-      throw new Error("Unknown mode");
-    }
 
-    flattened = flattened.filter((t) => t && (t.id || t.permalink_url || t.permalink || t.uri));
-
-    const unique = dedupeTracks(flattened);
-    const queueEntries = unique
-      .map((track, index) => queueEntryFromTrack(track, index))
-      .filter(isQueueEntry);
-    const resolvedEntries = await preResolvePlayableQueueEntries(queueEntries, signal);
-    const shuffledEntries = shuffleArray(resolvedEntries);
-    if (!shuffledEntries.length) throw new Error("No playable track URLs found for context");
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    await commitPlaybackQueue(shuffledEntries, 0, targetTabId, generation);
-    markAdvanced();
-    await notifyActiveTabState(signal);
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    log("Shuffle started", { mode: request.mode, count: playbackQueue.length, tabId: activeTabId });
-    await playNextInQueue(targetTabId, signal);
-    throwIfAborted(signal);
-    sendResponse({ success: true, count: playbackQueue.length, mode: request.mode });
-  } catch (error) {
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    console.error("Shuffle context failed", error);
-    const detail = describeApiError(error);
-    sendResponse({ success: false, error: detail || "Shuffle context failed" });
-  }
-}
-
-async function handleShufflePlaylist(
-  request: StartShufflePlaylistRequest,
-  sender: chrome.runtime.MessageSender,
-  sendResponse: (response: RuntimeResponse) => void
-) {
-  const generation = beginQueueGeneration();
-  const signal = getQueueGenerationSignal(generation);
-  try {
-    await hydratePlaybackState();
-    throwIfAborted(signal);
-    const targetTabId = resolveTargetTabId(request.tabId, sender?.tab?.id, activeTabId);
-    const token = await getAuthToken(signal);
-    const clientId = await getClientId(false, signal);
-    if (!request.url) throw new Error("No playlist URL provided");
-
-    // Resolve playlist by URL to get id + next_href if paginated
-    const playlistData = await resolveResource(request.url, clientId, token, signal);
-    const playlistDetails = (
-      await fetchPlaylistDetails(playlistData?.id || playlistData?.uri, token, clientId, signal)
-        .catch((error) => fallbackUnlessAborted(error, signal, null))
-    ) || playlistData;
-    const tracks = await fetchPlaylistTracks(playlistDetails, token, clientId, false, signal);
-
-    const unique = dedupeTracks(tracks);
-    const queueEntries = unique
-      .map((track, index) => queueEntryFromTrack(track, index))
-      .filter(isQueueEntry);
-    const resolvedEntries = await preResolvePlayableQueueEntries(queueEntries, signal);
-    const shuffledEntries = shuffleArray(resolvedEntries);
-    if (!shuffledEntries.length) throw new Error("No playable track URLs found in playlist");
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    await commitPlaybackQueue(shuffledEntries, 0, targetTabId, generation);
-    markAdvanced();
-    await notifyActiveTabState(signal);
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    log("Shuffle started", { mode: "playlist", count: playbackQueue.length, tabId: activeTabId });
-    await playNextInQueue(targetTabId, signal);
-    throwIfAborted(signal);
-    sendResponse({ success: true, count: playbackQueue.length, mode: "playlist", title: playlistData.title });
-  } catch (error) {
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    console.error("Shuffle playlist failed", error);
-    const detail = describeApiError(error);
-    sendResponse({ success: false, error: detail || "Shuffle playlist failed" });
-  }
-}
-
-async function handleShufflePlaylists(
-  request: StartShufflePlaylistsRequest,
-  sender: chrome.runtime.MessageSender,
-  sendResponse: (response: RuntimeResponse) => void
-) {
-  const generation = beginQueueGeneration();
-  const signal = getQueueGenerationSignal(generation);
-  try {
-    await hydratePlaybackState();
-    throwIfAborted(signal);
-    const targetTabId = resolveTargetTabId(request.tabId, sender?.tab?.id, activeTabId);
-    const token = await getAuthToken(signal);
-    const clientId = await getClientId(false, signal);
-    if (!request.url) throw new Error("Missing url");
-
-    const userId = await resolveUserIdFromUrl(request.url, clientId, token, signal);
-
-    const { items: playlists, endpoint: playlistsEndpoint } = await tryFetchAll(
-      [
-        `https://api-v2.soundcloud.com/users/${userId}/playlists_without_albums`,
-        `https://api-v2.soundcloud.com/users/${userId}/playlists`,
-        `https://api-v2.soundcloud.com/users/${userId}/sets`,
-      ],
-      token,
-      clientId,
-      signal
-    );
-    log("Playlists fetched", { endpoint: playlistsEndpoint, count: playlists.length });
-
-    // The /you/sets library page also lists playlists the user liked, so
-    // include those when shuffling from there. Failures are non-fatal.
-    const cleanUrl = String(request.url).split("?")[0];
-    if (cleanUrl.includes("/you/") || cleanUrl.endsWith("/you")) {
-      const likedPlaylists = await fetchAllTracks(
-        `https://api-v2.soundcloud.com/users/${userId}/playlist_likes`,
-        token,
-        clientId,
-        signal
-      ).catch((error) => fallbackUnlessAborted(error, signal, []));
-      if (likedPlaylists.length) {
-        log("Liked playlists merged", { count: likedPlaylists.length });
-        playlists.push(...likedPlaylists.map((item) => item?.playlist || item));
+      if (isYouUrl(request.url)) {
+        const likedPlaylists = await fetchAllTracks(`https://api-v2.soundcloud.com/users/${userId}/playlist_likes`, token, clientId, signal)
+          .catch((e) => fallbackUnlessAborted(e, signal, [] as ScCollectionItem[]));
+        if (likedPlaylists.length) playlists.push(...likedPlaylists.map((item) => (item?.playlist || item) as ScCollectionItem));
       }
-    }
 
-    const playlistUris = playlists
-      .map(extractPlaylistApiUrl)
-      .filter((u) => typeof u === "string" && u.includes("api-v2.soundcloud.com/playlists/"));
+      const playlistUris = Array.from(
+        new Set(playlists.map(extractPlaylistApiUrl).filter((u): u is string => typeof u === "string" && u.includes("api-v2.soundcloud.com/playlists/")))
+      );
+      if (!playlistUris.length) throw new Error("No playlists found for user");
 
-    if (!playlistUris.length) {
-      const sample = playlists
-        .slice(0, 3)
-        .map((p) => Object.keys(p || {}).slice(0, 12))
-        .map((keys) => keys.join(","))
-        .join(" | ");
-      throw new Error(`No playlists found for user (sample keys: ${sample || "n/a"})`);
-    }
-
-    const trackEntryMap = new Map<string, QueueEntry>();
-    await mapWithConcurrency(playlistUris, 3, async (uri) => {
-      try {
-        const details = (
-          await fetchPlaylistDetails(uri, token, clientId, signal)
-            .catch((error) => fallbackUnlessAborted(error, signal, null))
-        ) || { uri };
-        const tracks = await fetchPlaylistTracks(details, token, clientId, false, signal);
-        const flattened = tracks
-          .map((item: any) => item?.track || item)
-          .filter((track: any) => track && (track.id || track.permalink_url || track.permalink || track.uri));
-        const unique = dedupeTracks(flattened);
-        for (const track of unique) {
-          const entry = queueEntryFromTrack(track);
-          if (entry?.url && !trackEntryMap.has(entry.url)) trackEntryMap.set(entry.url, entry);
+      const trackEntryMap = new Map<string, QueueEntry>();
+      let completed = 0;
+      await mapWithConcurrency(playlistUris, 3, async (uri) => {
+        try {
+          const details: ScPlaylist =
+            (await fetchPlaylistDetails(uri, token, clientId, signal).catch((e) => fallbackUnlessAborted(e, signal, null))) || { uri };
+          const tracks = await fetchPlaylistTracks(details, token, clientId, true, signal);
+          for (const track of dedupeTracks(filterPlayableTracks(tracks))) {
+            const entry = queueEntryFromTrack(track);
+            if (entry?.url && !trackEntryMap.has(entry.url)) trackEntryMap.set(entry.url, entry);
+          }
+        } catch (e) {
+          throwIfAborted(signal);
+          console.warn(LOG_PREFIX, "Playlist skipped (failed to fetch tracks):", errorMessage(e));
+        } finally {
+          completed += 1;
+          report({
+            phase: "fetch",
+            message: `Playlists ${completed}/${playlistUris.length} (${trackEntryMap.size} tracks)`,
+            completed,
+            total: playlistUris.length,
+            fetchedCount: trackEntryMap.size,
+          });
         }
-      } catch (e) {
-        throwIfAborted(signal);
-        console.warn(LOG_PREFIX, "Playlist skipped (failed to fetch tracks):", errorMessage(e));
-      }
-    }, signal);
+      }, signal);
 
-    const queueEntries = Array.from(trackEntryMap.values())
-      .map((entry, index) => sanitizeQueueEntry({ ...entry, index }, index))
-      .filter(isQueueEntry);
-    const resolvedEntries = await preResolvePlayableQueueEntries(queueEntries, signal);
-    const shuffledEntries = shuffleArray(resolvedEntries);
-    if (!shuffledEntries.length) throw new Error("No playable tracks found across playlists");
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-
-    await commitPlaybackQueue(shuffledEntries, 0, targetTabId, generation);
-    markAdvanced();
-    await notifyActiveTabState(signal);
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    log("Shuffle started", { mode: "playlists", playlists: playlistUris.length, count: playbackQueue.length, tabId: activeTabId });
-    await playNextInQueue(targetTabId, signal);
-    throwIfAborted(signal);
-    sendResponse({ success: true, count: playbackQueue.length, playlists: playlistUris.length, mode: "playlists" });
-  } catch (error) {
-    if (!isCurrentQueueGeneration(generation)) {
-      sendResponse({ success: false, superseded: true, error: "Shuffle request was superseded" });
-      return;
-    }
-    console.error("Shuffle playlists failed", error);
-    const detail = describeApiError(error);
-    sendResponse({ success: false, error: detail || "Shuffle playlists failed" });
-  }
+      return {
+        entries: Array.from(trackEntryMap.values()).map((entry, idx) => sanitizeQueueEntry({ ...entry, index: idx }, idx)).filter(isQueueEntry),
+        sourceLabel: `All Playlists (${playlistUris.length})`,
+        emptyError: "No playable tracks found across playlists",
+        extraResponse: { mode: "playlists", playlists: playlistUris.length },
+      };
+    },
+  });
 }
 
 // ---- MESSAGE ROUTING ----
 
-chrome.runtime.onMessage.addListener((req: RuntimeRequest, sender, sendResponse) => {
-  if (req?.type === "GET_STATUS") {
-    (async () => {
-      await hydratePlaybackState();
-      const requesterTabId = resolveTargetTabId(req?.requesterTabId, sender?.tab?.id);
-      sendResponse(getStatusSnapshot({ requesterTabId }));
-    })().catch((e) => {
-      sendResponse({ isShuffling: false, count: 0, currentIndex: 0, error: e?.message || String(e) });
+function replyAsync(
+  sendResponse: (response: RuntimeResponse) => void,
+  fn: () => Promise<RuntimeResponse>,
+  onError?: (error: unknown) => RuntimeResponse
+) {
+  fn()
+    .then(sendResponse)
+    .catch((e) => {
+      if (isAbortError(e)) { sendResponse({ ok: true, superseded: true }); return; }
+      sendResponse(onError ? onError(e) : { ok: false, error: errorMessage(e) });
     });
-    return true;
-  }
+  return true;
+}
 
-  if (req?.type === "GET_QUEUE") {
-    (async () => {
-      await hydratePlaybackState();
-      const requesterTabId = resolveTargetTabId(req?.requesterTabId, sender?.tab?.id);
-      const maxItems = typeof req?.maxItems === "number" && Number.isFinite(req.maxItems)
-        ? Math.max(1, Math.min(MAX_POPUP_QUEUE_ITEMS, Math.floor(req.maxItems)))
-        : MAX_POPUP_QUEUE_ITEMS;
-      sendResponse({
-        ok: true,
-        ...getStatusSnapshot({ requesterTabId }),
-        currentEntry: playbackQueue[currentIndex] || null,
-        remainingCount: Math.max(playbackQueue.length - currentIndex - 1, 0),
-        upNextEntries: getQueueEntriesForPopup(maxItems),
+function handleSkipMessage(
+  delta: 1 | -1,
+  req: { tabId?: number | null },
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response: RuntimeResponse) => void
+) {
+  return replyAsync(sendResponse, async () => {
+    await hydratePlaybackState();
+    if (sender?.tab?.id !== undefined && !isFromActiveTab(sender.tab.id)) {
+      return { ok: true, ...getStatusSnapshot() };
+    }
+    await skipQueueStep(delta, resolveTargetTabId(req?.tabId, sender?.tab?.id));
+    return { ok: true, ...getStatusSnapshot() };
+  });
+}
+
+chrome.runtime.onMessage.addListener((req: RuntimeRequest, sender, sendResponse) => {
+  switch (req?.type) {
+    case "GET_STATUS":
+      return replyAsync(
+        sendResponse,
+        async () => {
+          await hydratePlaybackState();
+          return getStatusSnapshot({ requesterTabId: resolveTargetTabId(req.requesterTabId, sender?.tab?.id) });
+        },
+        (e) => ({ isShuffling: false, count: 0, currentIndex: 0, error: errorMessage(e) })
+      );
+
+    case "GET_QUEUE":
+      return replyAsync(sendResponse, async () => {
+        await hydratePlaybackState();
+        const requesterTabId = resolveTargetTabId(req.requesterTabId, sender?.tab?.id);
+        const maxItems = typeof req.maxItems === "number" && Number.isFinite(req.maxItems)
+          ? Math.max(1, Math.min(MAX_POPUP_QUEUE_ITEMS, Math.floor(req.maxItems)))
+          : MAX_POPUP_QUEUE_ITEMS;
+        const { entries, matchedCount } = getQueueEntriesForPopup(maxItems, typeof req.query === "string" ? req.query : "");
+        return {
+          ok: true,
+          ...getStatusSnapshot({ requesterTabId }),
+          currentEntry: playbackQueue[currentIndex] || null,
+          remainingCount: Math.max(playbackQueue.length - currentIndex - 1, 0),
+          matchedCount,
+          upNextEntries: entries,
+        };
       });
-    })().catch((e) => sendResponse({ ok: false, error: e?.message || String(e) }));
-    return true;
-  }
 
-  if (req?.type === "STOP_SHUFFLE") {
-    (async () => {
-      await stopShuffle();
-      sendResponse({ ok: true, ...getStatusSnapshot() });
-    })().catch((e) => sendResponse({ ok: false, error: e?.message || String(e) }));
-    return true;
-  }
-
-  if (req?.type === "PLAY_QUEUE_INDEX") {
-    (async () => {
-      await hydratePlaybackState();
-      const senderTabId = resolveTargetTabId(req?.tabId, sender?.tab?.id, activeTabId);
-      if (senderTabId === null) {
-        sendResponse({ ok: false, error: "No active SoundCloud tab found" });
-        return;
-      }
-      if (activeTabId === null) activeTabId = senderTabId;
-      const result = await playQueueIndex(senderTabId, Number(req?.index));
-      sendResponse(result);
-    })().catch((e) => sendResponse({ ok: false, error: e?.message || String(e) }));
-    return true;
-  }
-  
-  // New Context Handler (handles Likes, Reposts, Tracks for ANY user)
-  if (req?.type === "START_SHUFFLE_CONTEXT") {
-    handleShuffleContext(req, sender, sendResponse);
-    return true;
-  }
-
-  // Legacy/Popup Handler for "My Likes" (mapped to context)
-  if (req?.type === "START_SHUFFLE_LIKES") {
-    // Simulate context request for logged in user
-    handleShuffleContext({
-        type: "START_SHUFFLE_CONTEXT",
-        mode: 'likes',
-        url: 'https://soundcloud.com/you/likes',
-        tabId: req.tabId,
-    }, sender, sendResponse);
-    return true;
-  }
-
-  if (req?.type === "START_SHUFFLE_PLAYLIST") {
-    handleShufflePlaylist(req, sender, sendResponse);
-    return true;
-  }
-
-  if (req?.type === "START_SHUFFLE_PLAYLISTS") {
-    handleShufflePlaylists(req, sender, sendResponse);
-    return true;
-  }
-
-  if (req?.type === "TRACK_FINISHED") {
-    (async () => {
-      await hydratePlaybackState();
-      const senderTabId = sender?.tab?.id;
-      if (!isFromActiveTab(senderTabId)) {
-        log("Ignore TRACK_FINISHED from non-controller tab", {
-          senderTabId,
-          activeTabId,
-        });
-        return;
-      }
-      if (shouldIgnoreTrackFinished()) {
-        log("Ignore TRACK_FINISHED (recent advance)");
-        return;
-      }
-      if (!playbackQueue.length) {
-        log("TRACK_FINISHED with empty queue (state lost?)");
-        return;
-      }
-      await commitPlaybackPosition(currentIndex + 1);
-      markAdvanced();
-      await notifyActiveTabState();
-      if (currentIndex < playbackQueue.length) {
-        const tabId = resolveTargetTabId(senderTabId, activeTabId);
-        await playNextInQueue(tabId);
-      }
-    })()
-      .then(() => sendResponse({ ok: true }))
-      .catch((e) => {
-        console.error("TRACK_FINISHED handler failed", e);
-        sendResponse({ ok: false, error: e?.message || String(e) });
+    case "STOP_SHUFFLE":
+      return replyAsync(sendResponse, async () => {
+        await stopShuffle();
+        return { ok: true, ...getStatusSnapshot() };
       });
-    return true;
-  }
 
-  if (req?.type === "SKIP_NEXT") {
-    (async () => {
-      await hydratePlaybackState();
-      const senderTabId = sender?.tab?.id;
-      if (!isFromActiveTab(senderTabId)) {
-        log("Ignore SKIP_NEXT from non-controller tab", {
-          senderTabId,
-          activeTabId,
-        });
-        return;
-      }
-      if (playbackQueue.length) {
-        await commitPlaybackPosition(Math.min(currentIndex + 1, playbackQueue.length - 1));
-        markAdvanced();
+    case "PLAY_QUEUE_INDEX":
+      return replyAsync(sendResponse, async () => {
+        await hydratePlaybackState();
+        const targetTabId = resolveTargetTabId(activeTabId, req.tabId, sender?.tab?.id);
+        if (targetTabId === null) return { ok: false, error: "No active SoundCloud tab found" };
+        if (activeTabId === null) activeTabId = targetTabId;
+        return playQueueIndex(targetTabId, Number(req.index));
+      });
+
+    case "RESHUFFLE_REMAINING":
+      return replyAsync(sendResponse, async () => {
+        await hydratePlaybackState();
+        return reshuffleRemainingQueue(resolveTargetTabId(req.tabId, sender?.tab?.id));
+      });
+
+    case "SET_AUTO_RESHUFFLE":
+      return replyAsync(sendResponse, async () => {
+        await hydratePlaybackState();
+        autoReshuffleEnabled = Boolean(req.enabled);
+        await storageSet({ [SETTINGS_STORAGE_KEY]: { autoReshuffle: autoReshuffleEnabled } });
         await notifyActiveTabState();
-        await playNextInQueue(resolveTargetTabId(senderTabId, activeTabId));
-      }
-    })()
-      .then(() => sendResponse({ ok: true }))
-      .catch((e) => {
-        console.error("SKIP_NEXT handler failed", e);
-        sendResponse({ ok: false, error: e?.message || String(e) });
+        return { ok: true, ...getStatusSnapshot() };
       });
-    return true;
-  }
 
-  if (req?.type === "SKIP_PREV") {
-    (async () => {
-      await hydratePlaybackState();
-      const senderTabId = sender?.tab?.id;
-      if (!isFromActiveTab(senderTabId)) {
-        log("Ignore SKIP_PREV from non-controller tab", {
-          senderTabId,
-          activeTabId,
-        });
-        return;
-      }
-      if (playbackQueue.length) {
-        await commitPlaybackPosition(Math.max(currentIndex - 1, 0));
+    case "TAKE_OVER_TAB":
+      return replyAsync(sendResponse, async () => {
+        await hydratePlaybackState();
+        const targetTabId = resolveTargetTabId(req.tabId, sender?.tab?.id);
+        return targetTabId === null ? { ok: false, error: "Invalid tab id" } : takeOverActiveTab(targetTabId);
+      });
+
+    case "CHECK_UPDATES":
+      return replyAsync(sendResponse, async () => {
+        const updateInfo = await checkForUpdates(req.force === true);
+        return { ok: true, updateInfo };
+      });
+
+    case "DISMISS_UPDATE":
+      return replyAsync(sendResponse, async () => {
+        const updateInfo = await dismissUpdateNotification(req.version);
+        return { ok: true, updateInfo };
+      });
+
+    case "START_SHUFFLE_CONTEXT":
+      handleShuffleContext(req, sender, sendResponse);
+      return true;
+
+    case "START_SHUFFLE_LIKES":
+      handleShuffleContext({ type: "START_SHUFFLE_CONTEXT", mode: "likes", url: "https://soundcloud.com/you/likes", tabId: req.tabId }, sender, sendResponse);
+      return true;
+
+    case "START_SHUFFLE_PLAYLIST":
+      handleShufflePlaylist(req, sender, sendResponse);
+      return true;
+
+    case "START_SHUFFLE_PLAYLISTS":
+      handleShufflePlaylists(req, sender, sendResponse);
+      return true;
+
+    case "TRACK_FINISHED":
+      return replyAsync(sendResponse, async () => {
+        await hydratePlaybackState();
+        const senderTabId = sender?.tab?.id;
+        if (!isFromActiveTab(senderTabId) || shouldIgnoreTrackFinished() || !playbackQueue.length) {
+          return { ok: true };
+        }
+        const nextIndex = currentIndex + 1;
+        if (nextIndex >= playbackQueue.length && autoReshuffleEnabled) {
+          const generation = beginQueueGeneration();
+          const signal = getQueueGenerationSignal(generation);
+          await commitPlaybackQueue(shuffleArray(playbackQueue), 0, resolveTargetTabId(activeTabId, senderTabId), generation, currentSourceLabel);
+          markAdvanced();
+          await notifyActiveTabState(signal);
+          await playNextInQueue(resolveTargetTabId(senderTabId, activeTabId), signal);
+          return { ok: true };
+        }
+        const stepSignal = beginPlaybackStep();
+        await commitPlaybackPosition(nextIndex, stepSignal);
         markAdvanced();
-        await notifyActiveTabState();
-        await playNextInQueue(resolveTargetTabId(senderTabId, activeTabId));
-      }
-    })()
-      .then(() => sendResponse({ ok: true }))
-      .catch((e) => {
-        console.error("SKIP_PREV handler failed", e);
-        sendResponse({ ok: false, error: e?.message || String(e) });
+        await notifyActiveTabState(stepSignal);
+        if (currentIndex < playbackQueue.length) {
+          await playNextInQueue(resolveTargetTabId(senderTabId, activeTabId), stepSignal);
+        }
+        return { ok: true };
       });
-    return true;
-  }
 
-  return false;
+    case "SKIP_NEXT":
+      return handleSkipMessage(1, req, sender, sendResponse);
+
+    case "SKIP_PREV":
+      return handleSkipMessage(-1, req, sender, sendResponse);
+
+    default:
+      return false;
+  }
 });
 })();

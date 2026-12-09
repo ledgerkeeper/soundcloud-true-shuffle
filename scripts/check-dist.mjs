@@ -19,11 +19,13 @@ await Promise.all(requiredFiles.map((file) => access(file)));
 
 const manifest = JSON.parse(await readFile("dist/manifest.json", "utf8"));
 const background = manifest?.background?.service_worker;
-const contentScript = manifest?.content_scripts?.[0]?.js?.[0];
+const contentScripts = (manifest?.content_scripts || []).flatMap((entry) => entry?.js || []);
 const popup = manifest?.action?.default_popup;
-const injected = manifest?.web_accessible_resources?.[0]?.resources?.[0];
+const webAccessible = (manifest?.web_accessible_resources || []).flatMap((entry) => entry?.resources || []);
 
-const manifestReferences = [background, contentScript, popup, injected].filter(Boolean);
+const manifestReferences = Array.from(
+  new Set([background, ...contentScripts, popup, ...webAccessible].filter(Boolean))
+);
 await Promise.all(manifestReferences.map((file) => access(join("dist", file))));
 await Promise.all(manifestReferences.map((file) => access(file)));
 

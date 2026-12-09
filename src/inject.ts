@@ -1,20 +1,28 @@
-// Native-context helper; runs in MAIN world to poke SoundCloud's player/router
+// Native-context helper; runs in MAIN world to drive SoundCloud's player/router natively
 (function () {
-  const log = (...args: unknown[]) => console.log("[SC True Shuffle][inject]", ...args);
+  const pageGlobal = window as unknown as Record<string, unknown>;
+  if (pageGlobal.__SC_SHUFFLE_INJECT_LOADED__) return;
+  pageGlobal.__SC_SHUFFLE_INJECT_LOADED__ = true;
+
+  const log = (...args: unknown[]) => {
+    if (pageGlobal.__SC_SHUFFLE_DEBUG__) console.log("[SC True Shuffle][inject]", ...args);
+  };
 
   type WebpackRequire = ((moduleId: string | number) => unknown) & {
     c?: Record<string, { exports?: unknown }>;
     m?: Record<string, unknown>;
   };
 
-  type SoundCloudModel = {
-    get?: (key: string) => unknown;
-  };
+  type SoundCloudModel = { get?: (key: string) => unknown };
 
   type SoundCloudPlayerManager = {
     getCurrentSound: () => SoundCloudModel | null | undefined;
     isPlaying: () => boolean;
     playCurrent: (options?: Record<string, unknown>) => unknown;
+    pause?: () => unknown;
+    playNext?: (...args: unknown[]) => unknown;
+    next?: (...args: unknown[]) => unknown;
+    on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
     playSource: (
       source: SoundCloudModel,
       sound: SoundCloudModel,
@@ -32,20 +40,115 @@
     ) => {
       done?: (callback: (model: SoundCloudModel) => void) => unknown;
       fail?: (callback: (error: unknown) => void) => unknown;
-      then?: (
-        resolve: (model: SoundCloudModel) => void,
-        reject: (error: unknown) => void
-      ) => unknown;
+      then?: (resolve: (model: SoundCloudModel) => void, reject: (error: unknown) => void) => unknown;
     };
   };
 
-  type WebpackRuntime = {
-    require: WebpackRequire;
-    legacy: boolean;
+  type WebpackRuntime = { require: WebpackRequire; legacy: boolean };
+  type NativePlaybackParts = {
+    manager: SoundCloudPlayerManager;
+    SoundModel: SoundCloudModelConstructor;
+    layoutModule: { getCurrentLayoutInfo: () => unknown } | null;
   };
 
   let cachedWebpackRuntime: WebpackRuntime | null = null;
-  let nativePlayInFlight: { permalink: string; promise: Promise<boolean> } | null = null;
+  let cachedPlaybackParts: NativePlaybackParts | null = null;
+  let nativePlayGeneration = 0;
+  let nativePlayInFlight: { permalink: string; generation: number; promise: Promise<boolean> } | null = null;
+
+  let shuffleActive = false;
+  let nativeRepeatOne = false;
+  let ownPlaySourceDepth = 0;
+  let lastFinishSignalAt = 0;
+  let lastNativeEndedEmitAt = 0;
+  const hookedManagers = new WeakSet<SoundCloudPlayerManager>();
+  const hookedMediaElements = new WeakSet<HTMLMediaElement>();
+
+  function emitNativeTrackEnded(reason: string) {
+    lastFinishSignalAt = Date.now();
+    if (!shuffleActive || nativeRepeatOne) return;
+    const now = Date.now();
+    if (now - lastNativeEndedEmitAt < 400) return;
+    lastNativeEndedEmitAt = now;
+    log("Native track end intercepted", reason);
+    window.dispatchEvent(new CustomEvent("SC_SHUFFLE_NATIVE_TRACK_ENDED", { detail: { reason } }));
+  }
+
+  function installMediaElementHook() {
+    if (typeof HTMLMediaElement === "undefined" || !HTMLMediaElement.prototype?.play) return;
+    const proto = HTMLMediaElement.prototype as HTMLMediaElement & { __scShuffleHooked?: boolean };
+    if (proto.__scShuffleHooked) return;
+    proto.__scShuffleHooked = true;
+
+    const originalPlay = proto.play;
+    proto.play = function (this: HTMLMediaElement, ...args: []) {
+      if (!hookedMediaElements.has(this)) {
+        hookedMediaElements.add(this);
+        this.addEventListener("ended", () => {
+          emitNativeTrackEnded("media-ended");
+        }, { passive: true });
+        this.addEventListener("seeked", () => {
+          if (!shuffleActive || nativeRepeatOne) return;
+          const dur = this.duration;
+          const cur = this.currentTime;
+          if (this.ended || (Number.isFinite(dur) && dur > 0 && Number.isFinite(cur) && dur - cur <= 0.35)) {
+            emitNativeTrackEnded("media-seeked-end");
+          }
+        }, { passive: true });
+      }
+      return originalPlay.apply(this, args);
+    };
+  }
+
+  function attachPlayManagerHooks(manager: SoundCloudPlayerManager) {
+    if (hookedManagers.has(manager)) return;
+    hookedManagers.add(manager);
+
+    try {
+      if (typeof manager.on === "function") {
+        manager.on("finish", () => emitNativeTrackEnded("play-manager-finish"));
+        manager.on("audio:finish", () => emitNativeTrackEnded("play-manager-audio-finish"));
+      }
+    } catch {}
+
+    const wrapNextMethod = (key: "playNext" | "next") => {
+      const original = manager[key];
+      if (typeof original !== "function") return;
+      manager[key] = function (...args: unknown[]) {
+        if (shuffleActive && !nativeRepeatOne && ownPlaySourceDepth === 0) {
+          emitNativeTrackEnded(`play-manager-${key}`);
+          return undefined;
+        }
+        return original.apply(this, args);
+      };
+    };
+    wrapNextMethod("playNext");
+    wrapNextMethod("next");
+
+    const originalPlaySource = manager.playSource;
+    if (typeof originalPlaySource === "function") {
+      manager.playSource = function (source, sound, context, options) {
+        if (shuffleActive && !nativeRepeatOne && ownPlaySourceDepth === 0) {
+          const opt = options as { userInitiated?: boolean; autoplay?: boolean } | undefined;
+          const ctx = context as { autoplay?: boolean } | undefined;
+          const isAutomatic =
+            opt?.userInitiated === false ||
+            opt?.autoplay === true ||
+            ctx?.autoplay === true ||
+            (opt?.userInitiated !== true && Date.now() - lastFinishSignalAt < 2500);
+          if (isAutomatic) {
+            try { manager.pause?.(); } catch {}
+            emitNativeTrackEnded("play-manager-autoplay");
+            return undefined;
+          }
+        }
+        return originalPlaySource.call(this, source, sound, context, options);
+      };
+    }
+    log("Attached native PlayManager hooks");
+  }
+
+  installMediaElementHook();
 
   function urlsRoughlyMatch(a: string, b: string) {
     try {
@@ -57,20 +160,22 @@
     }
   }
 
+  function normalizeTrackText(value: string | null | undefined) {
+    return String(value || "")
+      .normalize("NFKC")
+      .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLocaleLowerCase();
+  }
+
   function clickRouterLink(permalink: string) {
     const link = Array.from(document.querySelectorAll<HTMLAnchorElement>("a[href]")).find((anchor) =>
       urlsRoughlyMatch(anchor.href, permalink)
     );
-
     if (!link) return false;
-
     try {
-      link.dispatchEvent(new MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-        button: 0,
-        view: window,
-      }));
+      link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, view: window }));
       log("router link click navigation", permalink);
       return true;
     } catch (e) {
@@ -81,68 +186,46 @@
 
   function invokeReactClick(element: HTMLElement) {
     const propsKey = Object.getOwnPropertyNames(element).find((key) => key.startsWith("__reactProps$"));
-    const elementRecord = element as unknown as Record<string, unknown>;
-    const directProps = propsKey ? elementRecord[propsKey] as {
-      onClick?: (event: unknown) => unknown;
-    } | null | undefined : null;
+    const record = element as unknown as Record<string, unknown>;
+    let onClick = (propsKey ? (record[propsKey] as { onClick?: (event: unknown) => unknown } | null) : null)?.onClick;
 
-    let onClick = directProps?.onClick;
     if (typeof onClick !== "function") {
       const fiberKey = Object.getOwnPropertyNames(element).find((key) => key.startsWith("__reactFiber$"));
-      let fiber = fiberKey ? elementRecord[fiberKey] as {
+      let fiber = (fiberKey ? record[fiberKey] : null) as {
         memoizedProps?: { onClick?: (event: unknown) => unknown };
         pendingProps?: { onClick?: (event: unknown) => unknown };
         return?: unknown;
-      } | null | undefined : null;
-
+      } | null;
       for (let depth = 0; fiber && depth < 8; depth += 1) {
         const candidate = fiber.memoizedProps?.onClick || fiber.pendingProps?.onClick;
-        if (typeof candidate === "function") {
-          onClick = candidate;
-          break;
-        }
+        if (typeof candidate === "function") { onClick = candidate; break; }
         fiber = fiber.return as typeof fiber;
       }
     }
     if (typeof onClick !== "function") return false;
 
-    const nativeEvent = new MouseEvent("click", {
-      bubbles: true,
-      cancelable: true,
-      button: 0,
-      view: window,
-    });
+    const nativeEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, view: window });
+    let defaultPrevented = false;
     let propagationStopped = false;
-    const event = {
+    const syntheticEvent = {
       bubbles: true,
       button: 0,
       buttons: 0,
       cancelable: true,
       currentTarget: element,
-      defaultPrevented: false,
+      get defaultPrevented() { return defaultPrevented; },
       detail: 1,
-      isDefaultPrevented() {
-        return this.defaultPrevented;
-      },
-      isPropagationStopped() {
-        return propagationStopped;
-      },
+      isDefaultPrevented() { return defaultPrevented; },
+      isPropagationStopped() { return propagationStopped; },
       nativeEvent,
       persist() {},
-      preventDefault() {
-        this.defaultPrevented = true;
-        nativeEvent.preventDefault();
-      },
-      stopPropagation() {
-        propagationStopped = true;
-        nativeEvent.stopPropagation();
-      },
+      preventDefault() { defaultPrevented = true; nativeEvent.preventDefault(); },
+      stopPropagation() { propagationStopped = true; nativeEvent.stopPropagation(); },
       target: element,
       timeStamp: Date.now(),
       type: "click",
     };
-
-    onClick(event);
+    onClick(syntheticEvent);
     log("invoked React onClick", element.getAttribute("aria-label") || "unknown");
     return true;
   }
@@ -153,12 +236,7 @@
       element.focus?.();
       if (invokeReactClick(element)) return true;
       for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-        element.dispatchEvent(new MouseEvent(type, {
-          bubbles: true,
-          cancelable: true,
-          button: 0,
-          view: window,
-        }));
+        element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, view: window }));
       }
       element.click();
       log("mouse click sequence", label || "unknown");
@@ -172,26 +250,15 @@
   function captureSoundCloudWebpackRuntime(): WebpackRuntime | null {
     if (cachedWebpackRuntime) return cachedWebpackRuntime;
 
-    const pageWindow = window as unknown as Record<string, unknown>;
-    const legacyChunks = pageWindow.webpackJsonp;
+    const legacyChunks = pageGlobal.webpackJsonp;
     if (Array.isArray(legacyChunks)) {
       const capture: { value: WebpackRequire | null } = { value: null };
       const moduleId = `sc_shuffle_capture_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-      const moduleFactories = {
-        [moduleId]: (_module: unknown, _exports: unknown, webpackRequire: WebpackRequire) => {
-          capture.value = webpackRequire;
-        },
-      };
-
       try {
-        legacyChunks.push([[], moduleFactories, [[moduleId]]]);
-        const captured = capture.value;
-        if (captured) {
-          try {
-            delete captured.m?.[moduleId];
-            delete captured.c?.[moduleId];
-          } catch {}
-          cachedWebpackRuntime = { require: captured, legacy: true };
+        legacyChunks.push([[], { [moduleId]: (_m: unknown, _e: unknown, req: WebpackRequire) => { capture.value = req; } }, [[moduleId]]]);
+        if (capture.value) {
+          try { delete capture.value.m?.[moduleId]; delete capture.value.c?.[moduleId]; } catch {}
+          cachedWebpackRuntime = { require: capture.value, legacy: true };
           return cachedWebpackRuntime;
         }
       } catch (error) {
@@ -199,30 +266,21 @@
       }
     }
 
-    for (const key of Object.keys(pageWindow)) {
+    for (const key of Object.keys(pageGlobal)) {
       if (!key.startsWith("webpackChunk")) continue;
-      const chunks = pageWindow[key];
+      const chunks = pageGlobal[key];
       if (!Array.isArray(chunks)) continue;
-
       const capture: { value: WebpackRequire | null } = { value: null };
       try {
-        chunks.push([
-          [`sc_shuffle_capture_${Date.now()}_${Math.random().toString(36).slice(2)}`],
-          {},
-          (webpackRequire: WebpackRequire) => {
-            capture.value = webpackRequire;
-          },
-        ]);
-        const captured = capture.value;
-        if (captured) {
-          cachedWebpackRuntime = { require: captured, legacy: false };
+        chunks.push([[`sc_shuffle_capture_${Date.now()}_${Math.random().toString(36).slice(2)}`], {}, (req: WebpackRequire) => { capture.value = req; }]);
+        if (capture.value) {
+          cachedWebpackRuntime = { require: capture.value, legacy: false };
           return cachedWebpackRuntime;
         }
       } catch (error) {
         log(`webpack capture failed for ${key}`, error);
       }
     }
-
     return null;
   }
 
@@ -246,7 +304,6 @@
         } catch {}
       }
     }
-
     for (const moduleRecord of Object.values(runtime.require.c || {})) {
       for (const candidate of exportCandidates(moduleRecord?.exports)) {
         if (predicate(candidate)) return candidate;
@@ -256,19 +313,18 @@
   }
 
   function isSoundCloudPlayerManager(value: unknown): value is SoundCloudPlayerManager {
-    const candidate = value as Partial<SoundCloudPlayerManager> | null;
-    return !!candidate &&
-      typeof candidate.playSource === "function" &&
-      typeof candidate.playCurrent === "function" &&
-      typeof candidate.getCurrentSound === "function" &&
-      typeof candidate.isPlaying === "function";
+    const c = value as Partial<SoundCloudPlayerManager> | null;
+    return !!c &&
+      typeof c.playSource === "function" &&
+      typeof c.playCurrent === "function" &&
+      typeof c.getCurrentSound === "function" &&
+      typeof c.isPlaying === "function";
   }
 
   function isSoundCloudModelConstructor(value: unknown): value is SoundCloudModelConstructor {
-    if (typeof value !== "function") return false;
-    const candidate = value as SoundCloudModelConstructor;
-    return typeof candidate.resolve === "function" &&
-      candidate.prototype?.resource_type === "sound";
+    return typeof value === "function" &&
+      typeof (value as SoundCloudModelConstructor).resolve === "function" &&
+      (value as SoundCloudModelConstructor).prototype?.resource_type === "sound";
   }
 
   function getModelString(model: SoundCloudModel | null | undefined, key: string) {
@@ -276,19 +332,13 @@
     return typeof value === "string" ? value : null;
   }
 
-  function currentSoundMatches(
-    manager: SoundCloudPlayerManager,
-    targetModel: SoundCloudModel | null,
-    permalink: string
-  ) {
+  function currentSoundMatches(manager: SoundCloudPlayerManager, targetModel: SoundCloudModel | null, permalink: string) {
     const current = manager.getCurrentSound();
     if (!current) return false;
     if (targetModel && current === targetModel) return true;
-
     const currentUrn = getModelString(current, "urn");
     const targetUrn = getModelString(targetModel, "urn");
     if (currentUrn && targetUrn && currentUrn === targetUrn) return true;
-
     const currentPermalink = getModelString(current, "permalink_url");
     return !!currentPermalink && urlsRoughlyMatch(currentPermalink, permalink);
   }
@@ -297,6 +347,7 @@
     manager: SoundCloudPlayerManager,
     targetModel: SoundCloudModel | null,
     permalink: string,
+    generation: number,
     timeoutMs = 5000,
     stableMs = 400
   ) {
@@ -304,6 +355,7 @@
     let playingSince = 0;
     return new Promise<boolean>((resolve) => {
       const tick = () => {
+        if (generation !== nativePlayGeneration) { resolve(false); return; }
         let matches = false;
         let playing = false;
         try {
@@ -313,45 +365,23 @@
 
         if (matches && playing) {
           if (!playingSince) playingSince = Date.now();
-          if (Date.now() - playingSince >= stableMs) {
-            resolve(true);
-            return;
-          }
+          if (Date.now() - playingSince >= stableMs) { resolve(true); return; }
         } else {
           playingSince = 0;
         }
-        if (Date.now() - startedAt >= timeoutMs) {
-          resolve(false);
-          return;
-        }
+        if (Date.now() - startedAt >= timeoutMs) { resolve(false); return; }
         window.setTimeout(tick, 100);
       };
       tick();
     });
   }
 
-  function resolveSoundCloudTrack(
-    SoundModel: SoundCloudModelConstructor,
-    permalink: string,
-    timeoutMs = 8000
-  ) {
+  function resolveSoundCloudTrack(SoundModel: SoundCloudModelConstructor, permalink: string, timeoutMs = 8000) {
     let parsed: URL;
-    try {
-      parsed = new URL(permalink, window.location.origin);
-    } catch {
-      return Promise.resolve<SoundCloudModel | null>(null);
-    }
-
-    const parts = parsed.pathname
-      .split("/")
-      .filter(Boolean)
-      .map((part) => decodeURIComponent(part));
-    if (parts.length < 2 || parts[1] === "sets") {
-      return Promise.resolve<SoundCloudModel | null>(null);
-    }
-
-    const secretToken = parsed.searchParams.get("secret_token") ||
-      (parts[2]?.startsWith("s-") ? parts[2] : undefined);
+    try { parsed = new URL(permalink, window.location.origin); } catch { return Promise.resolve<SoundCloudModel | null>(null); }
+    const parts = parsed.pathname.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    if (parts.length < 2 || parts[1] === "sets") return Promise.resolve<SoundCloudModel | null>(null);
+    const secretToken = parsed.searchParams.get("secret_token") || (parts[2]?.startsWith("s-") ? parts[2] : undefined);
 
     return new Promise<SoundCloudModel | null>((resolve) => {
       let settled = false;
@@ -362,7 +392,6 @@
         resolve(model);
       };
       const timeout = window.setTimeout(() => finish(null), timeoutMs);
-
       try {
         const deferred = SoundModel.resolve(parts[0], parts[1], secretToken);
         if (typeof deferred?.done === "function") {
@@ -381,7 +410,8 @@
     });
   }
 
-  function getNativePlaybackParts() {
+  function getNativePlaybackParts(): NativePlaybackParts | null {
+    if (cachedPlaybackParts) return cachedPlaybackParts;
     const runtime = captureSoundCloudWebpackRuntime();
     if (!runtime) return null;
 
@@ -395,7 +425,9 @@
       (value): value is { getCurrentLayoutInfo: () => unknown } =>
         !!value && typeof (value as { getCurrentLayoutInfo?: unknown }).getCurrentLayoutInfo === "function"
     );
-    return { manager, SoundModel, layoutModule };
+    attachPlayManagerHooks(manager);
+    cachedPlaybackParts = { manager, SoundModel, layoutModule };
+    return cachedPlaybackParts;
   }
 
   async function playThroughSoundCloudManager(permalink: string) {
@@ -404,16 +436,17 @@
       return nativePlayInFlight.promise;
     }
 
+    const generation = ++nativePlayGeneration;
     const operation = (async () => {
       const parts = getNativePlaybackParts();
-      if (!parts) return false;
+      if (!parts || generation !== nativePlayGeneration) return false;
 
       const { manager, SoundModel, layoutModule } = parts;
       if (currentSoundMatches(manager, null, permalink)) {
         if (manager.isPlaying() === true) return true;
         try {
           manager.playCurrent({ userInitiated: true });
-          return await waitForNativePlayback(manager, null, permalink);
+          return await waitForNativePlayback(manager, null, permalink, generation);
         } catch (error) {
           log("native playCurrent failed", error);
           return false;
@@ -421,21 +454,22 @@
       }
 
       const track = await resolveSoundCloudTrack(SoundModel, permalink);
-      if (!track) return false;
+      if (!track || generation !== nativePlayGeneration) return false;
 
       try {
         const layoutInfo = layoutModule?.getCurrentLayoutInfo();
-        manager.playSource(
-          track,
-          track,
-          {
-            restoreUrl: permalink,
-            sourceInfo: {},
-            ...(layoutInfo === undefined ? {} : { layoutInfo }),
-          },
-          { userInitiated: true, seek: 0 }
-        );
-        const playing = await waitForNativePlayback(manager, track, permalink);
+        ownPlaySourceDepth += 1;
+        try {
+          manager.playSource(
+            track,
+            track,
+            { restoreUrl: permalink, sourceInfo: {}, ...(layoutInfo === undefined ? {} : { layoutInfo }) },
+            { userInitiated: true, seek: 0 }
+          );
+        } finally {
+          ownPlaySourceDepth = Math.max(0, ownPlaySourceDepth - 1);
+        }
+        const playing = await waitForNativePlayback(manager, track, permalink, generation);
         log(playing ? "native PlayManager started track" : "native PlayManager did not confirm playback", permalink);
         return playing;
       } catch (error) {
@@ -444,7 +478,7 @@
       }
     })();
 
-    nativePlayInFlight = { permalink, promise: operation };
+    nativePlayInFlight = { permalink, generation, promise: operation };
     try {
       return await operation;
     } finally {
@@ -455,7 +489,9 @@
   function getFooterPlayButton(): HTMLElement | null {
     const selectors = [
       'button[aria-label][class*="playControl"]',
-      'button.playControl[aria-label]',
+      "button.playControl[aria-label]",
+      '.playControls button[aria-label^="Play"]',
+      '.playControls button[aria-label^="Pause"]',
       'button[aria-label^="Play"]',
       'button[aria-label^="Pause"]',
     ];
@@ -470,11 +506,8 @@
     if (!element) return false;
     const label = `${element.getAttribute("aria-label") || ""} ${element.getAttribute("title") || ""}`.toLowerCase();
     const className = String(element.className || "").toLowerCase();
-    if (label.includes("pause")) return false;
-    if (className.includes("sc-button-pause")) return false;
-    if (label.includes("play")) return true;
-    if (className.includes("sc-button-play")) return true;
-    return false;
+    if (label.includes("pause") || className.includes("sc-button-pause")) return false;
+    return label.includes("play") || className.includes("sc-button-play");
   }
 
   function isVisiblyRendered(element: HTMLElement | null) {
@@ -482,11 +515,11 @@
     const rect = element.getBoundingClientRect?.();
     if (rect && (rect.width <= 0 || rect.height <= 0)) return false;
     const style = window.getComputedStyle?.(element);
-    if (style && (style.display === "none" || style.visibility === "hidden")) return false;
-    return true;
+    return !style || (style.display !== "none" && style.visibility !== "hidden");
   }
 
-  function getModernTrackPageButton(): HTMLElement | null {
+  function getModernTrackPageButton(expectedTitle: string | null = null): HTMLElement | null {
+    const normalizedExpectedTitle = normalizeTrackText(expectedTitle);
     const buttonSelector =
       'button[aria-label="Play"], button[aria-label="Pause"], button[aria-label^="Play "], button[aria-label^="Pause "]';
     const headings = Array.from(document.querySelectorAll<HTMLElement>(
@@ -494,8 +527,11 @@
     ));
     const candidates: HTMLElement[] = [];
     for (const heading of headings) {
-      const trackHeader = heading.closest('section[aria-label="Track header"]');
-      const headerButton = trackHeader?.querySelector<HTMLElement>(buttonSelector);
+      if (normalizedExpectedTitle) {
+        const headingTitle = normalizeTrackText(heading.getAttribute?.("title") || heading.textContent);
+        if (headingTitle && headingTitle !== normalizedExpectedTitle) continue;
+      }
+      const headerButton = heading.closest('section[aria-label="Track header"]')?.querySelector<HTMLElement>(buttonSelector);
       if (headerButton && !candidates.includes(headerButton)) candidates.push(headerButton);
 
       let container: Element | null = heading.parentElement;
@@ -509,16 +545,40 @@
     if (visibleCandidate) return visibleCandidate;
     if (candidates.length) return candidates[0];
 
-    const directCandidates = Array.from(document.querySelectorAll<HTMLElement>(buttonSelector)).filter((button) =>
-      !button.closest("nav, [role='navigation'], .playControls, aside")
+    const direct = Array.from(document.querySelectorAll<HTMLElement>(buttonSelector)).filter(
+      (button) => !button.closest("nav, [role='navigation'], .playControls, aside")
     );
-    return directCandidates.find(isVisiblyRendered) || directCandidates[0] || null;
+    return direct.find(isVisiblyRendered) || direct[0] || null;
   }
 
-  function getTargetedPagePlayButton(permalink: string | null): HTMLElement | null {
+  const LEGACY_PLAY_BUTTON_SELECTORS = [
+    ".soundTitle__playButton a.playButton",
+    '.soundTitle__playButton a[class*="playButton"]',
+    '.soundTitle__playButton a[class*="sc-button-play"]',
+    '.soundTitle__playButton a[role="button"][aria-label^="Play"]',
+    '.soundTitle__playButton a[role="button"][title^="Play"]',
+    ".soundTitle__playButton button.playButton",
+    '.soundTitle__playButton button[class*="playButton"]',
+    '.soundTitle__playButton button[class*="sc-button-play"]',
+    ".fullHero a.playButton",
+    '.fullHero a[class*="playButton"]',
+    '.fullHero a[class*="sc-button-play"]',
+    '.fullHero button.playButton',
+    '.fullHero button[class*="playButton"]',
+    '.fullHero button[class*="sc-button-play"]',
+    '.fullHero button[aria-label^="Play"]',
+    ".listenEngagement a.playButton",
+    ".listenEngagement button.playButton",
+    '.listenEngagement button[aria-label^="Play"]',
+    ".soundActions a.playButton",
+    ".soundActions button.playButton",
+    '.soundActions button[aria-label^="Play"]',
+  ];
+
+  function getTargetedPagePlayButton(permalink: string | null, expectedTitle: string | null = null): HTMLElement | null {
     if (!permalink) return null;
     if (urlsRoughlyMatch(window.location.href, permalink)) {
-      const modernButton = getModernTrackPageButton();
+      const modernButton = getModernTrackPageButton(expectedTitle);
       if (isPlayStartButton(modernButton)) return modernButton;
     }
     const links = Array.from(document.querySelectorAll<HTMLAnchorElement>("a[href]"))
@@ -526,93 +586,56 @@
       .slice(0, 12);
 
     for (const link of links) {
-      const container =
-        link.closest(".listenEngagement, .fullHero, .soundActions, .trackItem, li, article, section, div") ||
-        link.parentElement;
-      if (!container) continue;
-
-      const playBtn = container.querySelector<HTMLElement>(
+      const container = link.closest(".listenEngagement, .fullHero, .soundActions, .trackItem, li, article, section, div") || link.parentElement;
+      const playBtn = container?.querySelector<HTMLElement>(
         "a.playButton, a[class*='playButton'], a[class*='sc-button-play'], a[role='button'][title^='Play'], a[role='button'][aria-label^='Play'], button.playButton, button[class*='playButton'], button[class*='sc-button-play'], button[aria-label^='Play'], button[title^='Play']"
       );
       if (playBtn && !playBtn.closest(".playControls") && isPlayStartButton(playBtn)) return playBtn;
     }
 
-    const primarySelectors = [
-      ".soundTitle__playButton a.playButton",
-      '.soundTitle__playButton a[class*="playButton"]',
-      '.soundTitle__playButton a[class*="sc-button-play"]',
-      '.soundTitle__playButton a[role="button"][aria-label^="Play"]',
-      '.soundTitle__playButton a[role="button"][title^="Play"]',
-      ".soundTitle__playButton button.playButton",
-      '.soundTitle__playButton button[class*="playButton"]',
-      '.soundTitle__playButton button[class*="sc-button-play"]',
-      ".fullHero a.playButton",
-      '.fullHero a[class*="playButton"]',
-      '.fullHero a[class*="sc-button-play"]',
-      '.fullHero a[role="button"][aria-label^="Play"]',
-      '.fullHero a[role="button"][title^="Play"]',
-      ".fullHero button.playButton",
-      '.fullHero button[class*="playButton"]',
-      '.fullHero button[class*="sc-button-play"]',
-      '.fullHero button[aria-label^="Play"]',
-      '.fullHero button[title^="Play"]',
-      ".listenEngagement a.playButton",
-      '.listenEngagement a[class*="playButton"]',
-      '.listenEngagement a[class*="sc-button-play"]',
-      '.listenEngagement a[role="button"][aria-label^="Play"]',
-      '.listenEngagement a[role="button"][title^="Play"]',
-      ".listenEngagement button.playButton",
-      '.listenEngagement button[class*="playButton"]',
-      '.listenEngagement button[class*="sc-button-play"]',
-      '.listenEngagement button[aria-label^="Play"]',
-      '.listenEngagement button[title^="Play"]',
-      ".soundActions a.playButton",
-      '.soundActions a[class*="playButton"]',
-      '.soundActions a[class*="sc-button-play"]',
-      '.soundActions a[role="button"][aria-label^="Play"]',
-      '.soundActions a[role="button"][title^="Play"]',
-      ".soundActions button.playButton",
-      '.soundActions button[class*="playButton"]',
-      '.soundActions button[class*="sc-button-play"]',
-      '.soundActions button[aria-label^="Play"]',
-      '.soundActions button[title^="Play"]',
-    ];
-
-    for (const sel of primarySelectors) {
+    for (const sel of LEGACY_PLAY_BUTTON_SELECTORS) {
       const btn = document.querySelector<HTMLElement>(sel);
       if (btn && !btn.closest(".playControls") && isPlayStartButton(btn)) return btn;
     }
-
     return null;
   }
 
   function clickFooterPlayCurrent() {
     const btn = getFooterPlayButton();
     const label = `${btn?.getAttribute("aria-label") || ""} ${btn?.getAttribute("title") || ""}`.toLowerCase();
-    if (!btn || !label.includes("play current")) return false;
-    return triggerMouseClick(btn, "footer-play-current");
+    return !!btn && label.includes("play current") && triggerMouseClick(btn, "footer-play-current");
   }
 
-  function clickTargetedPagePlay(permalink: string | null) {
-    const btn = getTargetedPagePlayButton(permalink);
-    if (!btn) return false;
-    return triggerMouseClick(btn, "targeted-page-play");
+  function clickTargetedPagePlay(permalink: string | null, expectedTitle: string | null = null) {
+    const btn = getTargetedPagePlayButton(permalink, expectedTitle);
+    return !!btn && triggerMouseClick(btn, "targeted-page-play");
+  }
+
+  function normalizePushStateUrl(permalink: string): string {
+    try {
+      const parsed = new URL(permalink, window.location.origin);
+      if (parsed.origin !== window.location.origin && (parsed.hostname === "soundcloud.com" || parsed.hostname.endsWith(".soundcloud.com"))) {
+        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      }
+      return permalink;
+    } catch {
+      return permalink;
+    }
   }
 
   function navigateTo(permalink: string) {
     if (!permalink) return false;
     try {
       if (clickRouterLink(permalink)) return true;
-
       if (window.history && typeof window.history.pushState === "function") {
-        window.history.pushState({}, "", permalink);
+        const safeTarget = normalizePushStateUrl(permalink);
+        window.history.pushState({}, "", safeTarget);
         window.dispatchEvent(new PopStateEvent("popstate"));
         window.dispatchEvent(new Event("pushstate"));
         window.dispatchEvent(new Event("locationchange"));
-        log("pushState navigation", permalink);
+        log("pushState navigation", safeTarget);
         return true;
       }
-      log("native navigation unavailable; hard reload intentionally skipped", permalink);
       return false;
     } catch (e) {
       log("navigation failed; hard reload intentionally skipped", e);
@@ -620,9 +643,20 @@
     }
   }
 
+  window.addEventListener("SC_SHUFFLE_SYNC_STATE", (e) => {
+    const detail = (e as CustomEvent<{ isShuffling?: boolean; repeatOne?: boolean } | null>).detail;
+    shuffleActive = detail?.isShuffling === true;
+    nativeRepeatOne = detail?.repeatOne === true;
+    if (shuffleActive) getNativePlaybackParts();
+  });
+
+  window.addEventListener("SC_SHUFFLE_MANUAL_SEEK_END", () => {
+    lastFinishSignalAt = Date.now();
+    if (shuffleActive) getNativePlaybackParts();
+  });
+
   window.addEventListener("SC_SHUFFLE_NAVIGATE", (e) => {
-    const permalink = (e as CustomEvent<string>).detail;
-    navigateTo(permalink);
+    navigateTo((e as CustomEvent<string>).detail);
   });
 
   window.addEventListener("SC_SHUFFLE_PLAY_CURRENT", () => {
@@ -630,12 +664,13 @@
   });
 
   window.addEventListener("SC_SHUFFLE_PAGE_PLAY", (e) => {
-    const detail = (e as CustomEvent<string | { url?: string } | null>).detail;
+    const detail = (e as CustomEvent<string | { url?: string; title?: string | null } | null>).detail;
     const permalink = typeof detail === "string" ? detail : detail?.url || null;
+    const expectedTitle = typeof detail === "object" && detail ? detail.title || null : null;
     if (!permalink) return;
 
     void playThroughSoundCloudManager(permalink).then((nativeStarted) => {
-      const domClicked = nativeStarted ? false : clickTargetedPagePlay(permalink);
+      const domClicked = nativeStarted ? false : clickTargetedPagePlay(permalink, expectedTitle);
       window.dispatchEvent(new CustomEvent("SC_SHUFFLE_PAGE_PLAY_RESULT", {
         detail: {
           url: permalink,
@@ -646,14 +681,10 @@
     });
   });
 
-  (window as any).SCShuffleNative = {
+  pageGlobal.SCShuffleNative = {
     navigateTo,
-    findPlayer() {
-      return getNativePlaybackParts()?.manager || null;
-    },
-    playTrack(trackUrnOrUrl: string) {
-      return playThroughSoundCloudManager(trackUrnOrUrl);
-    },
+    findPlayer() { return getNativePlaybackParts()?.manager || null; },
+    playTrack(trackUrnOrUrl: string) { return playThroughSoundCloudManager(trackUrnOrUrl); },
     playThroughSoundCloudManager,
     clickFooterPlayCurrent,
     clickTargetedPagePlay,
